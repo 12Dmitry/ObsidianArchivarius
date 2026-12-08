@@ -1,15 +1,17 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Net.Http;
-using System.Text;
+﻿using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading;
-using System.Threading.Tasks;
 using SecondBrain.Core.Ports;
 
 namespace SecondBrain.Infrastructure.Ollama;
+
+    /// <summary>Источник сырого ответа LLM для диагностики/fallback-логов.</summary>
+    public interface ILlmDiagnostics
+    {
+        string? LastRawResponse { get; }
+        string? LastParseError { get; }
+    }
 
 public sealed record OllamaOptions(
     string BaseUrl = "http://localhost:11434",
@@ -37,7 +39,7 @@ public sealed class OllamaChatRouter : IChatRouter
         return new OllamaChatClient(_httpClient, llmProfile, _baseUri);
     }
 
-    public LlmProfile Describe(string profile)
+    public LlmProfile Describe(string profile) //todo убрать строки в Enum
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(profile);
 
@@ -70,7 +72,7 @@ public sealed class OllamaChatRouter : IChatRouter
     }
 }
 
-public sealed class OllamaChatClient : IChatClient
+public sealed class OllamaChatClient : IChatClient, ILlmDiagnostics
 {
     private static readonly JsonSerializerOptions RequestJsonOptions = new()
     {

@@ -14,6 +14,7 @@ using SecondBrain.Core.Eval;
 using SecondBrain.Core.Model;
 using SecondBrain.Core.Ports;
 using SecondBrain.Infrastructure.Eval;
+using SecondBrain.Infrastructure.Linking;
 using SecondBrain.Infrastructure.Vault;
 using Xunit;
 using Xunit.Abstractions;
@@ -58,6 +59,13 @@ private readonly ITestOutputHelper _output = output;
                 Up: ["C99"],
                 DuplicateOf: "C99",
                 Action: "new"));
+        
+        chatClient.ExtractAsync<DedupArbitrationResponse>(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns(new DedupArbitrationResponse("new"));
 
         var clock = new MutableTimeProvider(BaseNow);
         var runner = new LinkEvalRunner(tempVault.Path, corpus, embeddingClient, chatRouter, clock);
@@ -290,7 +298,7 @@ private readonly ITestOutputHelper _output = output;
 
         IReadOnlyList<LinkEvalCase> cases =
         [
-            new LinkEvalCase(
+            new(
                 Id: "grey-merge",
                 Input: "Если добавлять теги внутрь фрагмента перед расчётом вектора, семантика искажается.",
                 RecipeId: "insight",
@@ -326,10 +334,17 @@ private readonly ITestOutputHelper _output = output;
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
             .Returns(new EvalLlmSelection(
-                Related: ["C2"],
+                Related: ["10_Notes/Related.md"],
                 Up: [],
-                DuplicateOf: "C1",
+                DuplicateOf: "10_Notes/Target.md", 
                 Action: "merge"));
+
+        chatClient.ExtractAsync<DedupArbitrationResponse>(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns(new DedupArbitrationResponse("merge"));
 
         var chatRouter = Substitute.For<IChatRouter>();
         chatRouter.Resolve("extract").Returns(chatClient);

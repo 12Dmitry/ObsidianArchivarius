@@ -217,7 +217,7 @@ public sealed class VaultStoreTests : IDisposable
 
         var stale = v1 with
         {
-            Metadata = v1.Metadata with { Title = "Stale Write" },
+            Metadata = v1.Metadata with { Title = "Stale WriteAsync" },
             Body = "Should not overwrite\n"
         };
         var staleResult = await _store.WriteAsync(stale, new WriteOptions(ExpectedHash: h1));

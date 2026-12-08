@@ -17,7 +17,7 @@ using SecondBrain.Core.Eval;
 using SecondBrain.Core.Model;
 using SecondBrain.Core.Ports;
 using SecondBrain.Infrastructure.Indexing;
-using SecondBrain.Infrastructure.Ollama;
+using SecondBrain.Infrastructure.Linking;
 using SecondBrain.Infrastructure.Vault;
 
 namespace SecondBrain.Infrastructure.Eval;
@@ -29,11 +29,12 @@ public sealed record EvalLlmSelection(
 [property: JsonPropertyName("action")] string? Action);
 
 public sealed record LinkEvalConfigReport(
-AblationConfig Config,
-LinkMetrics Metrics,
-int PromptTokens,
-string PromptHash,
-int RejectedHallucinations);
+    AblationConfig Config,
+    LinkMetrics Metrics,
+    double LinkPrecisionAt5Related,
+    int PromptTokens,
+    string PromptHash,
+    int RejectedHallucinations);
 
 public sealed record DedupScoreSummary(
 int MergeCount,
@@ -43,22 +44,27 @@ double? MaxMergeCosine,
 double? MaxNewCosine);
 
 public sealed record LinkEvalReport(
-DateTimeOffset At,
-string Model,
-string Profile,
-string PromptPack,
-string PromptHash,
-string EmbedModel,
-bool Live,
-int CaseCount,
-int CorpusCount,
-IReadOnlyList<LinkEvalConfigReport> Results,
-IReadOnlyList<ThresholdSweepPoint> DedupSweep,
-DedupScoreSummary? DedupStats,
-string LastReportJsonPath,
-string LastReportMarkdownPath,
-string? LastTraceLogPath = null,
-string? LastTraceNdjsonPath = null);
+    DateTimeOffset At,
+    string GitCommit,
+    string PipelineVersion,
+    string CorpusManifestHash,
+    string ModelFingerprint,
+    string Env,
+    string Model,
+    string Profile,
+    string PromptPack,
+    string PromptHash,
+    string EmbedModel,
+    bool Live,
+    int CaseCount,
+    int CorpusCount,
+    IReadOnlyList<LinkEvalConfigReport> Results,
+    IReadOnlyList<ThresholdSweepPoint> DedupSweep,
+    DedupScoreSummary? DedupStats,
+    string LastReportJsonPath,
+    string LastReportMarkdownPath,
+    string? LastTraceLogPath = null,
+    string? LastTraceNdjsonPath = null);
 
 public sealed record LinkCaseTraceEntry(
 string ConfigName,
@@ -85,53 +91,11 @@ double ElapsedMs);
 
 public sealed class LinkEvalRunner : ILinkEvalRunner
 {
-    private const string PromptPackName = "link-eval-v2";
-    private const int EmbedBatchSize = 128;
+        private const string PromptPackName = "link-eval-v2";
+        private const int EmbedBatchSize = 128;
     private const double LlmGreyZoneCosineFloor = 0.72;
 
-    private const string LlmSystemPrompt = """
-        Ты — строгий классификатор связей базы знаний SecondBrain (Obsidian/Zettelkasten).
-        Тебе даны входящая заметка и закрытый список кандидатов [C1], [C2], ... с типом, тегами и фрагментом текста.
-
-        ЖЕСТКИЕ ПРАВИЛА:
-        1. ЗАМКНУТЫЙ МИР: в полях "related", "up" и "duplicate_of" разрешено указывать ТОЛЬКО метки из переданного списка (например "C1", "C2"). Запрещено придумывать метки, названия или пути файлов вне списка.
-        2. КАРТЫ ("up"): в массив "up" включай ТОЛЬКО кандидатов с типом [type:map], тематически охватывающих входящую заметку (обычно 1 родительская карта, если подходящая карта есть в списке). Никогда не добавляй [type:map] в "related".
-        3. СВЯЗИ ("related"): выбери от 1 до 4 наиболее релевантных кандидатов (НЕ [type:map] и НЕ duplicate_of).
-           - Обязательно включай упомянутых в тексте людей [type:person], проекты [type:project], решения [type:decision] и тесно связанные заметки [type:insight]/[type:resource].
-           - НЕ включай контрастных двойников из другой системы, другой технологии с похожим термином или противоположного тезиса, если во входящем тексте нет прямого сравнения с ними.
-        4. ДЕДУПЛИКАЦИЯ ("action" и "duplicate_of"):
-           - Ставь "action": "merge" и "duplicate_of": "C..." ТОЛЬКО если входящий текст перефразирует и повторяет ту же самую атомарную мысль, что и кандидат, не добавляя нового события, встречи, инцидента или отдельного сценария.
-           - Если это новая встреча, решение, инцидент, отдельная практика или самостоятельный тезис — ставь "action": "new" и "duplicate_of": null.
-           - Даже при "action": "merge" обязательно укажи в "related" и "up" остальные подходящие связи из списка (исключая сам duplicate_of).
-        5. Отвечай строго валидным JSON по заданной схеме.
-        """;
-
-    private const string LlmJsonSchema = """
-        {
-          "type": "object",
-          "properties": {
-            "related": {
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "up": {
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "duplicate_of": {
-              "type": ["string", "null"]
-            },
-            "action": {
-              "type": "string",
-              "enum": ["new", "merge"]
-            }
-          },
-          "required": ["related", "up", "duplicate_of", "action"],
-          "additionalProperties": false
-        }
-        """;
-
-    private static readonly JsonSerializerOptions ReportJsonOptions = new()
+        private static readonly JsonSerializerOptions ReportJsonOptions = new()
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
@@ -164,23 +128,42 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
     private readonly IEmbeddingClient? _embeddingClient;
     private readonly IChatRouter? _chatRouter;
     private readonly TimeProvider _timeProvider;
+        private readonly DedupCascade _dedupCascade;
+        private readonly LlmTop5Filter? _llmTop5Filter;
+        private readonly List<DedupPairRecord> _dedupPairs = new();
 
-    public LinkEvalRunner(
-        string vaultRoot,
-        IReadOnlyList<NoteDocument> corpus,
-        IEmbeddingClient? embeddingClient = null,
-        IChatRouter? chatRouter = null,
-        TimeProvider? timeProvider = null)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
-        ArgumentNullException.ThrowIfNull(corpus);
+        public LinkEvalRunner(
+            string vaultRoot,
+            IReadOnlyList<NoteDocument> corpus,
+            IEmbeddingClient? embeddingClient = null,
+            IChatRouter? chatRouter = null,
+            TimeProvider? timeProvider = null,
+            LlmTop5FilterOptions? llmTop5Options = null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(vaultRoot);
+            ArgumentNullException.ThrowIfNull(corpus);
 
-        _vaultRoot = Path.GetFullPath(vaultRoot);
-        _corpus = corpus;
-        _embeddingClient = embeddingClient;
-        _chatRouter = chatRouter;
-        _timeProvider = timeProvider ?? TimeProvider.System;
-    }
+            _vaultRoot = Path.GetFullPath(vaultRoot);
+            _corpus = corpus;
+            _embeddingClient = embeddingClient;
+            _chatRouter = chatRouter;
+            _timeProvider = timeProvider ?? TimeProvider.System;
+            _dedupCascade = new DedupCascade(chatRouter);
+
+            if (chatRouter is not null)
+            {
+                LlmTop5FilterOptions filterOptions = llmTop5Options ?? new LlmTop5FilterOptions();
+                if (string.IsNullOrWhiteSpace(filterOptions.SystemPromptOverride))
+                {
+                    filterOptions = filterOptions with
+                    {
+                        SystemPromptOverride = LlmTop5Filter.LoadSystemPrompt(_vaultRoot)
+                    };
+                }
+
+                _llmTop5Filter = new LlmTop5Filter(chatRouter, _timeProvider, filterOptions);
+            }
+        }
 
     public string? LastReportJsonPath { get; private set; }
     public string? LastReportMarkdownPath { get; private set; }
@@ -203,6 +186,11 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         }
 
         ct.ThrowIfCancellationRequested();
+
+        string gitCommit = EvalReportWriter.GetGitCommit();
+        string pipelineVersion = typeof(LinkEvalRunner).Assembly.GetName().Version?.ToString() ?? "unknown";
+        string corpusManifestHash = EvalReportWriter.ComputeCorpusManifestHash(_corpus);
+        string envFingerprint = EvalReportWriter.GetEnvironmentFingerprint();
 
         string promptHash = ComputePromptHash();
         Dictionary<string, NoteDocument> corpusByPath = BuildCorpusLookup(_corpus);
@@ -227,7 +215,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 ct.ThrowIfCancellationRequested();
 
                 AblationConfig cfg = configs[c];
-                string variant = NormalizeVariant(cfg.ChunkTextVariant);
+                string variant = NormalizeVariant(cfg.ChunkTextVariant); //todo interesting
 
                 if (!variantCache.TryGetValue(variant, out VariantIndexContext? variantCtx))
                 {
@@ -276,7 +264,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                         .ToList();
 
                     IReadOnlyList<DedupCandidate> dedupCandidates = Array.Empty<DedupCandidate>();
-                    DedupDecision? dedupDecision = null;
 
                     if (canUseVector)
                     {
@@ -286,16 +273,48 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             queryVectorCache,
                             dedupCache,
                             ct).ConfigureAwait(false);
-
-                        dedupDecision = LinkMetricsCalculator.DecideDedup(
-                            dedupCandidates,
-                            cfg.CosineThreshold,
-                            cfg.MarginDelta);
                     }
 
                     string predictedAction = "new";
                     string? predictedDuplicateTarget = null;
+                    DedupDecision? dedupDecision = null;
                     bool arbitrated = false;
+
+                    if (dedupCandidates.Count > 0)
+                    {
+                        var cascadeDecision = await _dedupCascade.DecideAsync(
+                            new DedupCascadeInput(
+                                CaseId: evalCase.Id,
+                                NewText: evalCase.Input,
+                                NewTitle: null,      // заполните из NoteDocument, если доступен
+                                NewFolder: null,     // idem
+                                NewNoteType: null,   // idem
+                                Candidates: dedupCandidates
+                                    .Select((c, i) => new DedupCandidateFeatures(
+                                        Path: c.Path,
+                                        Title: c.Path,       // при наличии — реальный заголовок
+                                        Cosine: c.CosineScore,
+                                        RrfRank: i + 1))
+                                    .ToArray(),
+                                GoldAction: evalCase.Gold.Action,
+                                GoldTarget: evalCase.Gold.DuplicateOf),
+                            ct).ConfigureAwait(false);
+
+                        arbitrated = cascadeDecision.Arbitrated;
+
+                        dedupDecision = new DedupDecision(
+                            Kind: cascadeDecision.Action == "merge" ? DedupDecisionKind.Merge : DedupDecisionKind.New,
+                            TargetPath: cascadeDecision.TargetPath,
+                            TopScore: cascadeDecision.Features.Cosine,
+                            Margin: cascadeDecision.Features.MarginTop1Top2);
+
+                        _dedupPairs.Add(DedupPairDataset.FromDecision(
+                            new DedupCascadeInput(
+                                evalCase.Id, evalCase.Input, null, null, null,
+                                dedupCandidates.Select((c, i) => new DedupCandidateFeatures(c.Path, c.Path, c.CosineScore, i + 1)).ToArray(),
+                                evalCase.Gold.Action, evalCase.Gold.DuplicateOf),
+                            cascadeDecision));
+                    }
 
                     if (dedupDecision is not null)
                     {
@@ -322,61 +341,39 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
                     if (canUseLlm)
                     {
-                        List<ShortlistCandidate> shortlist = BuildShortlist(searchResult.Hits, corpusByPath, cfg.Graph);
-                        shortlistLines = shortlist.Select(FormatShortlistLine).ToList();
+                        // Up-карты в LLM не передаются и всегда остаются детерминированными.
+                        proposedUpMaps = SelectProposedUpMapsDeterministic(
+                            retrievedTop10,
+                            corpusByPath,
+                            cfg.Graph);
 
-                        if (shortlist.Count > 0)
+                        IReadOnlyList<string> deterministicTop5 = SelectProposedLinksDeterministic(
+                            retrievedTop10,
+                            corpusByPath,
+                            predictedDuplicateTarget);
+
+                        List<Top5Candidate> top5Candidates = BuildTop5Candidates(deterministicTop5, corpusByPath);
+
+                        LlmTop5FilterResult primary = await _llmTop5Filter!
+                            .FilterAsync(evalCase.Input, top5Candidates, ct)
+                            .ConfigureAwait(false);
+
+                        proposedLinks = primary.ProposedLinks;
+                        shortlistLines = primary.CandidateLines;
+                        llmRawResponse = primary.RawResponse;
+                        llmParseError = primary.ParseError;
+                        llmRejectedTokens = primary.RejectedOrdinals
+                            .Select(static n => n.ToString(CultureInfo.InvariantCulture))
+                            .ToList();
+                        totalPromptTokens += primary.PromptTokens;
+
+                        if (i < stabilitySampleLimit)
                         {
-                            IChatClient chatClient = _chatRouter!.Resolve("extract");
-                            bool needsArbitrationHint = dedupDecision?.Kind == DedupDecisionKind.Arbitrate ||
-                                (dedupCandidates.Count > 0 && dedupCandidates[0].CosineScore >= LlmGreyZoneCosineFloor);
-                            string userPrompt = BuildLlmUserPrompt(evalCase.Input, shortlist, needsArbitrationHint);
+                            LlmTop5FilterResult secondary = await _llmTop5Filter!
+                                .FilterAsync(evalCase.Input, top5Candidates, ct)
+                                .ConfigureAwait(false);
 
-                            LlmEvaluationOutcome primary = await EvaluateShortlistWithLlmAsync(
-                                chatClient,
-                                userPrompt,
-                                shortlist,
-                                dedupDecision,
-                                dedupCandidates,
-                                predictedAction,
-                                predictedDuplicateTarget,
-                                ct).ConfigureAwait(false);
-
-                            proposedLinks = primary.ProposedLinks;
-                            proposedUpMaps = primary.ProposedUpMaps;
-                            predictedAction = primary.PredictedAction;
-                            predictedDuplicateTarget = primary.PredictedDuplicateTarget;
-                            arbitrated = primary.Arbitrated;
-                            llmRawResponse = primary.RawResponse;
-                            llmParseError = primary.ParseError;
-                            llmParsedSelection = primary.ParsedSelection;
-                            llmRejectedTokens = primary.RejectedTokens;
-                            totalPromptTokens += EstimateTokens(LlmSystemPrompt) + EstimateTokens(userPrompt) + EstimateTokens(LlmJsonSchema);
-                            totalRejectedHallucinations += primary.RejectedHallucinations;
-
-                            if (i < stabilitySampleLimit)
-                            {
-                                LlmEvaluationOutcome secondary = await EvaluateShortlistWithLlmAsync(
-                                    chatClient,
-                                    userPrompt,
-                                    shortlist,
-                                    dedupDecision,
-                                    dedupCandidates,
-                                    dedupDecision?.Kind == DedupDecisionKind.Merge ? "merge" : "new",
-                                    dedupDecision?.Kind == DedupDecisionKind.Merge ? dedupDecision.TargetPath : null,
-                                    ct).ConfigureAwait(false);
-
-                                secondRunProposedLinks = secondary.ProposedLinks;
-                            }
-                        }
-                        else
-                        {
-                            proposedLinks = Array.Empty<string>();
-                            proposedUpMaps = Array.Empty<string>();
-                            if (i < stabilitySampleLimit)
-                            {
-                                secondRunProposedLinks = Array.Empty<string>();
-                            }
+                            secondRunProposedLinks = secondary.ProposedLinks;
                         }
                     }
                     else
@@ -444,7 +441,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 string cfgPromptHash = canUseLlm ? promptHash : string.Empty;
 
                 ablationResults.Add(new AblationResult(cfg, metrics, totalPromptTokens, cfgPromptHash));
-                configReports.Add(new LinkEvalConfigReport(cfg, metrics, totalPromptTokens, cfgPromptHash, totalRejectedHallucinations));
+                configReports.Add(new LinkEvalConfigReport(cfg, metrics, metrics.LinkPrecisionAt5, totalPromptTokens, cfgPromptHash, totalRejectedHallucinations));
             }
 
             IReadOnlyList<ThresholdSweepPoint> dedupSweep = Array.Empty<ThresholdSweepPoint>();
@@ -527,6 +524,11 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
             var report = new LinkEvalReport(
                 At: now,
+                GitCommit: gitCommit,
+                PipelineVersion: pipelineVersion,
+                CorpusManifestHash: corpusManifestHash,
+                ModelFingerprint: EvalReportWriter.GetModelFingerprint(chatModel, embedModel),
+                Env: envFingerprint,
                 Model: chatModel,
                 Profile: chatProfile,
                 PromptPack: PromptPackName,
@@ -552,6 +554,11 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
             await AtomicWriter.WriteAllTextAtomicAsync(mdPath, mdContent, ct).ConfigureAwait(false);
             await AtomicWriter.WriteAllTextAtomicAsync(traceLogPath, traceLogContent, ct).ConfigureAwait(false);
             await AtomicWriter.WriteAllTextAtomicAsync(traceNdjsonPath, traceNdjsonContent, ct).ConfigureAwait(false);
+
+        // Дамп пар для оффлайн-калибровки (трек B).
+        await DedupPairDataset.WriteAsync(
+            Path.Combine(_vaultRoot, DedupPairDataset.DefaultRelativePath.Replace('/', Path.DirectorySeparatorChar)),
+            _dedupPairs);
 
             LastReportJsonPath = jsonPath;
             LastReportMarkdownPath = mdPath;
@@ -743,7 +750,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
     public static string ComputePromptHash()
     {
-        string combined = $"{LlmSystemPrompt}\n{LlmJsonSchema}";
+        string combined = $"{LlmTop5Filter.DefaultSystemPrompt}\n{LlmTop5Filter.JsonSchema}";
         byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(combined));
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
@@ -1195,347 +1202,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         return sorted;
     }
 
-    private static async Task<LlmEvaluationOutcome> EvaluateShortlistWithLlmAsync(
-        IChatClient chatClient,
-        string userPrompt,
-        List<ShortlistCandidate> shortlist,
-        DedupDecision? dedupDecision,
-        IReadOnlyList<DedupCandidate> dedupCandidates,
-        string baselineAction,
-        string? baselineDuplicateTarget,
-        CancellationToken ct)
-    {
-        var labelToCandidate = new Dictionary<string, ShortlistCandidate>(StringComparer.OrdinalIgnoreCase);
-        var pathToCandidate = new Dictionary<string, ShortlistCandidate>(StringComparer.Ordinal);
-
-        foreach (ShortlistCandidate candidate in shortlist)
-        {
-            labelToCandidate[candidate.Label] = candidate;
-            pathToCandidate[candidate.Path] = candidate;
-        }
-
-        var dedupScoreByPath = new Dictionary<string, double>(StringComparer.Ordinal);
-        foreach (DedupCandidate dc in dedupCandidates)
-        {
-            dedupScoreByPath.TryAdd(dc.Path, dc.CosineScore);
-        }
-
-        EvalLlmSelection? selection = await chatClient.ExtractAsync<EvalLlmSelection>(
-            LlmSystemPrompt,
-            userPrompt,
-            LlmJsonSchema,
-            ct).ConfigureAwait(false);
-
-        string? rawResponse = null;
-        string? parseError = null;
-        if (chatClient is OllamaChatClient ollamaClient)
-        {
-            rawResponse = ollamaClient.LastRawResponse;
-            parseError = ollamaClient.LastParseError;
-        }
-        else if (selection is not null)
-        {
-            rawResponse = JsonSerializer.Serialize(selection, TraceNdjsonOptions);
-        }
-
-        if (selection is null && string.IsNullOrWhiteSpace(parseError))
-        {
-            parseError = "ExtractAsync returned null.";
-        }
-
-        var rejectedTokens = new List<string>();
-        string predictedAction = baselineAction;
-        string? predictedDuplicateTarget = baselineDuplicateTarget;
-        bool arbitrated = false;
-
-        if (dedupDecision?.Kind == DedupDecisionKind.Arbitrate)
-        {
-            arbitrated = true;
-            if (selection is not null &&
-                string.Equals(selection.Action?.Trim(), "merge", StringComparison.OrdinalIgnoreCase) &&
-                TryResolveShortlistTarget(
-                    selection.DuplicateOf,
-                    labelToCandidate,
-                    pathToCandidate,
-                    out ShortlistCandidate? dupCand,
-                    rejectedTokens))
-            {
-                predictedAction = "merge";
-                predictedDuplicateTarget = dupCand!.Path;
-            }
-            else
-            {
-                predictedAction = "new";
-                predictedDuplicateTarget = null;
-            }
-        }
-        else if (dedupDecision?.Kind == DedupDecisionKind.New &&
-                 dedupCandidates.Count > 0 &&
-                 dedupCandidates[0].CosineScore >= LlmGreyZoneCosineFloor &&
-                 selection is not null &&
-                 string.Equals(selection.Action?.Trim(), "merge", StringComparison.OrdinalIgnoreCase))
-        {
-            if (TryResolveShortlistTarget(
-                    selection.DuplicateOf,
-                    labelToCandidate,
-                    pathToCandidate,
-                    out ShortlistCandidate? dupCand,
-                    rejectedTokens) &&
-                !dupCand!.IsMap &&
-                dedupScoreByPath.TryGetValue(dupCand.Path, out double candCos) &&
-                candCos >= LlmGreyZoneCosineFloor)
-            {
-                arbitrated = true;
-                predictedAction = "merge";
-                predictedDuplicateTarget = dupCand.Path;
-            }
-        }
-        else if (selection is not null && !string.IsNullOrWhiteSpace(selection.DuplicateOf))
-        {
-            _ = TryResolveShortlistTarget(
-                selection.DuplicateOf,
-                labelToCandidate,
-                pathToCandidate,
-                out _,
-                rejectedTokens);
-        }
-
-        var proposedLinks = new List<string>(5);
-        var proposedUpMaps = new List<string>();
-        var seenLinks = new HashSet<string>(StringComparer.Ordinal);
-        var seenUp = new HashSet<string>(StringComparer.Ordinal);
-
-        if (selection?.Up is not null)
-        {
-            foreach (string rawUp in selection.Up)
-            {
-                if (TryResolveShortlistTarget(rawUp, labelToCandidate, pathToCandidate, out ShortlistCandidate? cand, rejectedTokens))
-                {
-                    if (seenUp.Add(cand!.Path))
-                    {
-                        proposedUpMaps.Add(cand.Path);
-                    }
-                }
-            }
-        }
-
-        if (selection?.Related is not null)
-        {
-            foreach (string rawRelated in selection.Related)
-            {
-                if (TryResolveShortlistTarget(rawRelated, labelToCandidate, pathToCandidate, out ShortlistCandidate? cand, rejectedTokens))
-                {
-                    if (cand!.IsMap)
-                    {
-                        if (seenUp.Add(cand.Path))
-                        {
-                            proposedUpMaps.Add(cand.Path);
-                        }
-
-                        continue;
-                    }
-
-                    if (predictedDuplicateTarget is not null &&
-                        string.Equals(cand.Path, predictedDuplicateTarget, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    if (seenLinks.Add(cand.Path) && proposedLinks.Count < 5)
-                    {
-                        proposedLinks.Add(cand.Path);
-                    }
-                }
-            }
-        }
-
-        return new LlmEvaluationOutcome(
-            ProposedLinks: proposedLinks,
-            ProposedUpMaps: proposedUpMaps,
-            PredictedAction: predictedAction,
-            PredictedDuplicateTarget: predictedDuplicateTarget,
-            Arbitrated: arbitrated,
-            RejectedHallucinations: rejectedTokens.Count,
-            RawResponse: rawResponse,
-            ParseError: parseError,
-            ParsedSelection: selection,
-            RejectedTokens: rejectedTokens);
-    }
-
-    private static bool TryResolveShortlistTarget(
-        string? rawToken,
-        IReadOnlyDictionary<string, ShortlistCandidate> labelToCandidate,
-        IReadOnlyDictionary<string, ShortlistCandidate> pathToCandidate,
-        out ShortlistCandidate? candidate,
-        List<string> rejectedTokens)
-    {
-        candidate = null;
-        if (string.IsNullOrWhiteSpace(rawToken))
-        {
-            return false;
-        }
-
-        string trimmed = rawToken.Trim();
-        if (trimmed.StartsWith('[') && trimmed.EndsWith(']') && trimmed.Length > 2)
-        {
-            trimmed = trimmed[1..^1].Trim();
-        }
-
-        if (labelToCandidate.TryGetValue(trimmed, out candidate))
-        {
-            return true;
-        }
-
-        string normalizedAsPath = NormalizePath(trimmed);
-        if (pathToCandidate.TryGetValue(normalizedAsPath, out candidate))
-        {
-            return true;
-        }
-
-        rejectedTokens.Add(rawToken.Trim());
-        return false;
-    }
-
-    private static List<ShortlistCandidate> BuildShortlist(
-        IReadOnlyList<SearchHit> hits,
-        IReadOnlyDictionary<string, NoteDocument> corpusByPath,
-        bool includeGraphUpMaps)
-    {
-        const int maxShortlistSize = 10;
-        var orderedPaths = new List<string>(maxShortlistSize);
-        var seenPaths = new HashSet<string>(StringComparer.Ordinal);
-        var hitByPath = new Dictionary<string, SearchHit>(StringComparer.Ordinal);
-
-        for (int i = 0; i < hits.Count && orderedPaths.Count < maxShortlistSize; i++)
-        {
-            SearchHit hit = hits[i];
-            string path = NormalizePath(hit.Path);
-            if (seenPaths.Add(path))
-            {
-                orderedPaths.Add(path);
-                hitByPath[path] = hit;
-            }
-        }
-
-        if (includeGraphUpMaps)
-        {
-            var graphUpMaps = new List<string>();
-            int seedsInspected = 0;
-
-            for (int i = 0; i < orderedPaths.Count && seedsInspected < 3; i++)
-            {
-                if (!corpusByPath.TryGetValue(orderedPaths[i], out NoteDocument? seedDoc) || IsMapNote(seedDoc))
-                {
-                    continue;
-                }
-
-                seedsInspected++;
-                foreach (string rawUp in seedDoc.Metadata.Up)
-                {
-                    if (string.IsNullOrWhiteSpace(rawUp))
-                    {
-                        continue;
-                    }
-
-                    string upPath = NormalizePath(rawUp);
-                    if (corpusByPath.ContainsKey(upPath) && !seenPaths.Contains(upPath) && !graphUpMaps.Contains(upPath, StringComparer.Ordinal))
-                    {
-                        graphUpMaps.Add(upPath);
-                    }
-                }
-            }
-
-            foreach (string mapPath in graphUpMaps)
-            {
-                if (orderedPaths.Count < maxShortlistSize)
-                {
-                    orderedPaths.Add(mapPath);
-                    seenPaths.Add(mapPath);
-                    continue;
-                }
-
-                int replaceIdx = -1;
-                for (int k = orderedPaths.Count - 1; k >= 5; k--)
-                {
-                    if (!corpusByPath.TryGetValue(orderedPaths[k], out NoteDocument? tailDoc) || !IsMapNote(tailDoc))
-                    {
-                        replaceIdx = k;
-                        break;
-                    }
-                }
-
-                if (replaceIdx >= 0)
-                {
-                    seenPaths.Remove(orderedPaths[replaceIdx]);
-                    orderedPaths[replaceIdx] = mapPath;
-                    seenPaths.Add(mapPath);
-                }
-            }
-        }
-
-        var shortlist = new List<ShortlistCandidate>(orderedPaths.Count);
-        for (int i = 0; i < orderedPaths.Count; i++)
-        {
-            string path = orderedPaths[i];
-            hitByPath.TryGetValue(path, out SearchHit? hit);
-            corpusByPath.TryGetValue(path, out NoteDocument? doc);
-
-            bool isMap = doc is not null && IsMapNote(doc);
-            string typeLabel = doc is not null
-                ? doc.Metadata.Type.ToString().ToLowerInvariant()
-                : "note";
-            string title = doc?.Metadata.Title ?? hit?.Title ?? path;
-            IReadOnlyList<string> tags = doc?.Metadata.Tags ?? (IReadOnlyList<string>?)hit?.Tags ?? Array.Empty<string>();
-            string snippet = doc is not null && !string.IsNullOrWhiteSpace(doc.Body)
-                ? TruncateText(doc.Body, 360)
-                : CollapseSpaces(hit?.Snippet ?? string.Empty);
-
-            shortlist.Add(new ShortlistCandidate(
-                Label: $"C{i + 1}",
-                Path: path,
-                Title: title,
-                TypeLabel: typeLabel,
-                Tags: tags,
-                Snippet: snippet,
-                IsMap: isMap));
-        }
-
-        return shortlist;
-    }
-
-    private static string FormatShortlistLine(ShortlistCandidate candidate)
-    {
-        string tagsPart = candidate.Tags.Count > 0
-            ? $" | tags: {string.Join(", ", candidate.Tags)}"
-            : string.Empty;
-        return $"[{candidate.Label}] [type:{candidate.TypeLabel}] {candidate.Title}{tagsPart} — {candidate.Snippet}";
-    }
-
-    private static string BuildLlmUserPrompt(
-        string inputText,
-        IReadOnlyList<ShortlistCandidate> shortlist,
-        bool needsDedupArbitration)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("Входящая заметка:");
-        sb.AppendLine(inputText);
-        sb.AppendLine();
-        sb.AppendLine("Закрытый список кандидатов (выбирай ТОЛЬКО эти метки):");
-
-        foreach (ShortlistCandidate candidate in shortlist)
-        {
-            sb.AppendLine(FormatShortlistLine(candidate));
-        }
-
-        if (needsDedupArbitration)
-        {
-            sb.AppendLine();
-            sb.AppendLine("Внимание: среди кандидатов есть семантически близкие заметки. Внимательно проверь, является ли входящий текст перефразом той же самой мысли (action=\"merge\", duplicate_of=\"C...\") или новой самостоятельной заметкой (action=\"new\", duplicate_of=null).");
-        }
-
-        return sb.ToString();
-    }
-
     private static List<string> SelectProposedLinksDeterministic(
         IReadOnlyList<string> retrievedTop10,
         IReadOnlyDictionary<string, NoteDocument> corpusByPath,
@@ -1560,6 +1226,28 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
         return links;
     }
+
+        private static List<Top5Candidate> BuildTop5Candidates(
+            IReadOnlyList<string> links,
+            IReadOnlyDictionary<string, NoteDocument> corpusByPath)
+        {
+            var candidates = new List<Top5Candidate>(links.Count);
+            for (int i = 0; i < links.Count && i < 5; i++)
+            {
+                string path = links[i];
+                corpusByPath.TryGetValue(path, out NoteDocument? doc);
+                string title = doc?.Metadata.Title ?? Path.GetFileNameWithoutExtension(path);
+                string text = doc is not null && !string.IsNullOrWhiteSpace(doc.Body) ? doc.Body : string.Empty;
+
+                candidates.Add(new Top5Candidate(
+                    Ordinal: i + 1,
+                    Path: path,
+                    Title: title,
+                    Text: text));
+            }
+
+            return candidates;
+        }
 
     private static List<string> SelectProposedUpMapsDeterministic(
         IReadOnlyList<string> retrievedTop10,
@@ -2252,27 +1940,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
     }
 
     private sealed record StoredChunkRow(string ChunkId, string Path, string EmbedText);
-
-    private sealed record ShortlistCandidate(
-        string Label,
-        string Path,
-        string Title,
-        string TypeLabel,
-        IReadOnlyList<string> Tags,
-        string Snippet,
-        bool IsMap);
-
-    private sealed record LlmEvaluationOutcome(
-        IReadOnlyList<string> ProposedLinks,
-        IReadOnlyList<string> ProposedUpMaps,
-        string PredictedAction,
-        string? PredictedDuplicateTarget,
-        bool Arbitrated,
-        int RejectedHallucinations,
-        string? RawResponse,
-        string? ParseError,
-        EvalLlmSelection? ParsedSelection,
-        IReadOnlyList<string> RejectedTokens);
 
     private sealed record AliasTargetInfo(string Path, bool IsMap, int TitleTokenCount);
 
