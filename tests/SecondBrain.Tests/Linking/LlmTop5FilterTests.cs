@@ -80,7 +80,8 @@ public sealed class LlmTop5FilterTests
     [Fact]
     public async Task FilterAsync_BrokenJson_FallsBackToDeterministicTop5()
     {
-        // Arrange: создаём 7 кандидатов, чтобы проверить ограничение именно до 5
+        // Arrange: 7 кандидатов — фильтр не режет список до 5 сам, лимит формирует раннер (BuildTop5Candidates);
+        // fallback возвращает всех переданных кандидатов
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(7);
         const string brokenJson = "{\"keep\": [1,";
         const string parseError = "Expected end of string, but instead reached end of data.";
@@ -104,7 +105,9 @@ public sealed class LlmTop5FilterTests
 
         // Assert
         result.UsedFallback.Should().BeTrue();
-        // result.ProposedLinks.Should().Equal(candidates.Take(5).Select(c => c.Path));  // todo типа у нас реально нигде нет проверки на то что их будет 5.. Мы на этапе кондидатов все уже проверили, а в фальтр такто не важно сколько пойдет. Ваабще лучше всего это динамически подстраивать
+        // Fallback возвращает всех переданных кандидатов без изменений: фильтр не ограничивает
+        // список до 5 — шортлист top-5 формирует раннер (BuildTop5Candidates).
+        result.ProposedLinks.Should().Equal(candidates.Select(c => c.Path));
         filter.LastRawResponse.Should().Be(brokenJson);
         filter.LastParseError.Should().Be(parseError);
     }
@@ -291,7 +294,7 @@ public sealed class LlmTop5FilterTests
 
         client.ExtractAsync<LlmKeepSelection>(
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())!
-            .Returns(Task.FromResult<LlmKeepSelection>(selection)); // Убран лишний '?' и приведён к точному типу
+            .Returns(Task.FromResult<LlmKeepSelection>(selection));
 
         // Приводим к ILlmDiagnostics для настройки свойств
         ((ILlmDiagnostics)client).LastRawResponse.Returns(rawResponse);
