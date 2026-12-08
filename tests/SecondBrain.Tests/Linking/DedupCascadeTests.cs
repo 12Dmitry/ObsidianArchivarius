@@ -142,7 +142,7 @@ public sealed class DedupCascadeTests
         var router = StubRouter(client);
         var cascade = new DedupCascade(router);
 
-        var decision = await cascade.DecideAsync(GrayInput(0.75));
+        var decision = await cascade.DecideAsync(GrayInput(0.75), allowArbitration: true);
 
         decision.Zone.Should().Be(DedupCascadeZone.GrayZone);
         decision.Action.Should().Be("merge");
@@ -163,7 +163,7 @@ public sealed class DedupCascadeTests
         var client = StubClient("new");
         var router = StubRouter(client);
 
-        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.78));
+        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.78), allowArbitration: true);
 
         decision.Zone.Should().Be(DedupCascadeZone.GrayZone);
         decision.Action.Should().Be("new");
@@ -182,7 +182,7 @@ public sealed class DedupCascadeTests
         var logs = new List<string>();
         var cascade = new DedupCascade(router, logs.Add);
 
-        var decision = await cascade.DecideAsync(GrayInput(0.75));
+        var decision = await cascade.DecideAsync(GrayInput(0.75), allowArbitration: true);
 
         decision.Zone.Should().Be(DedupCascadeZone.GrayZone);
         decision.Action.Should().Be("new");
@@ -198,7 +198,7 @@ public sealed class DedupCascadeTests
         var client = StubClient(action: null);
         var router = StubRouter(client);
 
-        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.75));
+        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.75), allowArbitration: true);
 
         decision.Action.Should().Be("new");
         decision.ParseError.Should().Contain("empty");
@@ -210,10 +210,29 @@ public sealed class DedupCascadeTests
         var client = StubClient("maybe");
         var router = StubRouter(client);
 
-        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.75));
+        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.75), allowArbitration: true);
 
         decision.Action.Should().Be("new");
         decision.ParseError.Should().Contain("invalid");
+    }
+
+    [Fact]
+    public async Task GrayZone_WithoutAllowArbitration_ReturnsNew_WithoutLlm()
+    {
+        var client = StubClient("merge");
+        var router = StubRouter(client);
+
+        var decision = await new DedupCascade(router).DecideAsync(GrayInput(0.75), allowArbitration: false);
+
+        decision.Zone.Should().Be(DedupCascadeZone.GrayZone);
+        decision.Action.Should().Be("new");
+        decision.TargetPath.Should().BeNull();
+        decision.Arbitrated.Should().BeTrue();
+        decision.ParseError.Should().Be("arbitration disabled for config");
+        decision.RawResponse.Should().BeNull();
+        router.DidNotReceive().Resolve(Arg.Any<string>());
+        await client.DidNotReceive().ExtractAsync<DedupArbitrationResponse>(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -221,7 +240,7 @@ public sealed class DedupCascadeTests
     {
         var router = StubRouter(StubClient("new"));
 
-        var atFloor = await new DedupCascade(router).DecideAsync(GrayInput(DedupCascade.GrayZoneFloor));
+        var atFloor = await new DedupCascade(router).DecideAsync(GrayInput(DedupCascade.GrayZoneFloor), allowArbitration: true);
         atFloor.Zone.Should().Be(DedupCascadeZone.GrayZone);
         atFloor.Arbitrated.Should().BeTrue();
 

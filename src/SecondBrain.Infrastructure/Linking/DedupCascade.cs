@@ -127,7 +127,20 @@ public sealed class DedupCascade
     /// <summary>Ошибка вызова/парсинга последнего арбитража (null при успехе).</summary>
     public string? LastParseError { get; private set; }
 
-    public async Task<DedupCascadeDecision> DecideAsync(DedupCascadeInput input, CancellationToken ct = default)
+    /// <summary>
+    /// Решает судьбу новой заметки по лучшему кандидату (auto-merge / auto-new / серая зона).
+    /// </summary>
+    /// <param name="input">Новая заметка, кандидаты и (для дампа) золото.</param>
+    /// <param name="allowArbitration">
+    /// Разрешён ли LLM-арбитраж серой зоны. По умолчанию <c>false</c>: серая зона возвращает
+    /// безопасный «new» (как FallbackNew, с ParseError="arbitration disabled for config"),
+    /// LLM не вызывается. Раннер LinkEval передаёт <c>cfg.Llm && chatRouter != null</c>.
+    /// </param>
+    /// <param name="ct">Токен отмены.</param>
+    public async Task<DedupCascadeDecision> DecideAsync(
+        DedupCascadeInput input,
+        bool allowArbitration = false,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -166,7 +179,12 @@ public sealed class DedupCascade
                 DedupCascadeZone.AutoNew, "new", null, features, false, null, null);
         }
 
-        // 3) Серая зона — LLM-арбитраж.
+        // 3) Серая зона — LLM-арбитраж, если конфигурация его разрешает.
+        if (!allowArbitration)
+        {
+            return ArbitrationDisabledNew(input, features);
+        }
+
         return await ArbitrateAsync(input, top1, features, ct).ConfigureAwait(false);
     }
 
@@ -245,6 +263,20 @@ public sealed class DedupCascade
             // сбой/таймаут/битый JSON → безопасный fallback
             return FallbackNew(input, features, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Серая зона без права арбитража (конфигурация без LLM): безопасный «new» без вызова LLM,
+    /// форма ответа — как у fallback-ветки арбитража.
+    /// </summary>
+    private DedupCascadeDecision ArbitrationDisabledNew(DedupCascadeInput input, DedupFeatures features)
+    {
+        const string error = "arbitration disabled for config";
+        LastRawResponse = null;
+        LastParseError = error;
+        _log?.Invoke($"[DedupCascade] arbitration disabled for case='{input.CaseId}': gray zone resolved as 'new'");
+        return new DedupCascadeDecision(
+            DedupCascadeZone.GrayZone, "new", null, features, Arbitrated: true, RawResponse: null, ParseError: error);
     }
 
     private DedupCascadeDecision FallbackNew(DedupCascadeInput input, DedupFeatures features, string error)
