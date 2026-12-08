@@ -91,9 +91,8 @@ double ElapsedMs);
 
 public sealed class LinkEvalRunner : ILinkEvalRunner
 {
-        private const string PromptPackName = "link-eval-v2";
-        private const int EmbedBatchSize = 128;
-    private const double LlmGreyZoneCosineFloor = 0.72;
+    private const string PromptPackName = "link-eval-v2";
+    private const int EmbedBatchSize = 128;
 
         private static readonly JsonSerializerOptions ReportJsonOptions = new()
     {
@@ -215,7 +214,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 ct.ThrowIfCancellationRequested();
 
                 AblationConfig cfg = configs[c];
-                string variant = NormalizeVariant(cfg.ChunkTextVariant); //todo interesting
+                string variant = NormalizeVariant(cfg.ChunkTextVariant);
 
                 if (!variantCache.TryGetValue(variant, out VariantIndexContext? variantCtx))
                 {
@@ -298,7 +297,8 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                                     .ToArray(),
                                 GoldAction: evalCase.Gold.Action,
                                 GoldTarget: evalCase.Gold.DuplicateOf),
-                            ct).ConfigureAwait(false);
+                            allowArbitration: canUseLlm,
+                            ct: ct).ConfigureAwait(false);
 
                         arbitrated = cascadeDecision.Arbitrated;
 
