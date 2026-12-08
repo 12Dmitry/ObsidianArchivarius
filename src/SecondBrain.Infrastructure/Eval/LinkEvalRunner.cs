@@ -373,6 +373,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             .Select(static n => n.ToString(CultureInfo.InvariantCulture))
                             .ToList();
                         totalPromptTokens += primary.PromptTokens;
+                        totalRejectedHallucinations += primary.RejectedOrdinals.Count;
 
                         if (i < stabilitySampleLimit)
                         {
@@ -509,7 +510,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
                     dedupSweep = LinkMetricsCalculator.SweepDedupThresholds(
                         sweepCases,
-                        minThreshold: 0.74,
+                        minThreshold: 0.62,
                         maxThreshold: 0.96,
                         step: 0.02,
                         marginDelta: sweepMarginDelta);
@@ -1900,7 +1901,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 }
             }
             else
-n            {
+            {
                 sb.Append(ch);
                 prevSpace = false;
             }
