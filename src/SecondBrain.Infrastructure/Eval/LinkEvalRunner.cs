@@ -28,6 +28,13 @@ public sealed record EvalLlmSelection(
 [property: JsonPropertyName("duplicate_of")] string? DuplicateOf,
 [property: JsonPropertyName("action")] string? Action);
 
+/// <summary>Отчёт по одной конфигурации абляции LinkEval.</summary>
+/// <param name="Config">Конфигурация абляции (L / V / H / H+G / H+G+LLM).</param>
+/// <param name="Metrics">Legacy-метрики прогона: <see cref="LinkMetrics.LinkPrecisionAt5"/> здесь считается по общему знаменателю (gold Related + Up) и потому завышена относительно честной.</param>
+/// <param name="LinkPrecisionAt5Related">Честная метрика precision@5 только по gold Related (без up-карт): среднее по кейсам от <see cref="EvalReportWriter.ComputeLinkPrecisionAt5Related(IReadOnlyList{string}, LinkGold)"/>; знаменатель — кейсы с gold Related или непустым top-5, зеркально legacy-знаменателю LinkMetricsCalculator.</param>
+/// <param name="PromptTokens">Суммарная оценка токенов промптов конфигурации (0 без LLM).</param>
+/// <param name="PromptHash">SHA-256 промпт-пака (системный промпт + JSON-схема LLM-фильтра top-5); пустая строка без LLM.</param>
+/// <param name="RejectedHallucinations">Сколько порядковых номеров LLM вышло за пределы шортлиста 1..N (галлюцинации, отсечённые closed-world валидатором).</param>
 public sealed record LinkEvalConfigReport(
     AblationConfig Config,
     LinkMetrics Metrics,
@@ -438,10 +445,11 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 }
 
                 LinkMetrics metrics = LinkMetricsCalculator.Compute(caseEvaluations);
+                double linkPrecisionAt5Related = ComputeLinkPrecisionAt5RelatedAverage(caseEvaluations);
                 string cfgPromptHash = canUseLlm ? promptHash : string.Empty;
 
                 ablationResults.Add(new AblationResult(cfg, metrics, totalPromptTokens, cfgPromptHash));
-                configReports.Add(new LinkEvalConfigReport(cfg, metrics, metrics.LinkPrecisionAt5, totalPromptTokens, cfgPromptHash, totalRejectedHallucinations));
+                configReports.Add(new LinkEvalConfigReport(cfg, metrics, linkPrecisionAt5Related, totalPromptTokens, cfgPromptHash, totalRejectedHallucinations));
             }
 
             IReadOnlyList<ThresholdSweepPoint> dedupSweep = Array.Empty<ThresholdSweepPoint>();
@@ -753,6 +761,35 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         string combined = $"{LlmTop5Filter.DefaultSystemPrompt}\n{LlmTop5Filter.JsonSchema}";
         byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(combined));
         return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Честная метрика LinkPrecisionAt5Related для одной конфигурации: среднее по кейсам
+    /// от <see cref="EvalReportWriter.ComputeLinkPrecisionAt5Related(IReadOnlyList{string}, LinkGold)"/>
+    /// (precision@5 строго по gold Related, без up-карт). Кейс участвует в знаменателе, если
+    /// у него есть gold Related или непустой предложенный top-5 — зеркально знаменателю
+    /// legacy-метрики LinkPrecisionAt5 в LinkMetricsCalculator.
+    /// </summary>
+    public static double ComputeLinkPrecisionAt5RelatedAverage(IReadOnlyList<LinkCaseEvaluation> cases)
+    {
+        ArgumentNullException.ThrowIfNull(cases);
+
+        double sum = 0.0;
+        int caseCount = 0;
+
+        foreach (LinkCaseEvaluation evaluation in cases)
+        {
+            List<string> proposedTop5 = evaluation.ProposedLinks.Take(5).ToList();
+            if (evaluation.Gold.Related.Length == 0 && proposedTop5.Count == 0)
+            {
+                continue;
+            }
+
+            caseCount++;
+            sum += EvalReportWriter.ComputeLinkPrecisionAt5Related(proposedTop5, evaluation.Gold);
+        }
+
+        return caseCount == 0 ? 0.0 : sum / caseCount;
     }
 
     private static string FormatTraceLog(LinkEvalReport report, IReadOnlyList<LinkCaseTraceEntry> entries)
@@ -1863,7 +1900,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 }
             }
             else
-            {
+n            {
                 sb.Append(ch);
                 prevSpace = false;
             }

@@ -504,6 +504,49 @@ private readonly ITestOutputHelper _output = output;
         await PersistCliEvalLogsAsync(evalDir, nameof(CliApp_EvalOfflineAndCompareCommands_SucceedWithTempVault));
     }
 
+    [Fact]
+    public void ComputeLinkPrecisionAt5RelatedAverage_OnlyCountsGoldRelated_WithLegacyStyleDenominator()
+    {
+        LinkGold goldRelated = new(
+            Related: ["notes/rel1.md", "notes/rel2.md"],
+            Up: ["notes/up1.md"],
+            HardNegatives: [],
+            DuplicateOf: null,
+            Mentions: new Dictionary<string, string>(),
+            Action: "new");
+
+        LinkGold goldUpOnly = new(
+            Related: [],
+            Up: ["notes/up1.md"],
+            HardNegatives: [],
+            DuplicateOf: null,
+            Mentions: new Dictionary<string, string>(),
+            Action: "new");
+
+        List<LinkCaseEvaluation> cases =
+        [
+            // 2 попадания из 5 по gold Related; up-карта в числитель не идёт.
+            CreateEvaluation("c-related", goldRelated, ["notes/rel1.md", "notes/up1.md", "notes/rel2.md", "notes/other.md", "notes/other2.md"]),
+            // Gold Related пуст, но top-5 непустой → кейс участвует в знаменателе со значением 0.
+            CreateEvaluation("c-up-only", goldUpOnly, ["notes/up1.md", "notes/other.md"]),
+            // Gold Related есть, но ничего не предложено → участвует со значением 0.
+            CreateEvaluation("c-empty-proposal", goldRelated, []),
+            // Ни gold Related, ни предложений → кейс НЕ участвует в знаменателе.
+            CreateEvaluation("c-both-empty", goldUpOnly, [])
+        ];
+
+        double average = LinkEvalRunner.ComputeLinkPrecisionAt5RelatedAverage(cases);
+
+        // (2/5 + 0 + 0) / 3 — знаменатель зеркален legacy LinkPrecisionAt5.
+        average.Should().BeApproximately(2.0 / 5.0 / 3.0, 1e-9);
+    }
+
+    [Fact]
+    public void ComputeLinkPrecisionAt5RelatedAverage_EmptyCaseList_ReturnsZero()
+    {
+        LinkEvalRunner.ComputeLinkPrecisionAt5RelatedAverage([]).Should().Be(0.0);
+    }
+
     private async Task PersistTestTraceAsync(LinkEvalRunner runner, string testName)
     {
         string testLogsDir = Path.Combine(AppContext.BaseDirectory, "TestLogs");
@@ -723,6 +766,21 @@ private readonly ITestOutputHelper _output = output;
 
         return Enum.GetValues<NoteType>().First(t => t != NoteType.Diary);
     }
+
+    private static LinkCaseEvaluation CreateEvaluation(string caseId, LinkGold gold, IReadOnlyList<string> proposedLinks)
+        => new(
+            caseId,
+            gold,
+            retrievedTop10: proposedLinks,
+            proposedLinks,
+            proposedUpMaps: Array.Empty<string>(),
+            resolvedMentions: new Dictionary<string, string>(),
+            predictedAction: "new",
+            predictedDuplicateTarget: null,
+            outOfCandidateCount: 0,
+            secondRunProposedLinks: null,
+            arbitrated: false,
+            elapsedMs: 1.0);
 
     private sealed class DeterministicTopicEmbeddingClient : IEmbeddingClient
     {
