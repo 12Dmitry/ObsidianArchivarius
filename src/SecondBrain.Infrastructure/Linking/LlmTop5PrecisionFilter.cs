@@ -93,7 +93,7 @@ public sealed class LlmTop5Filter
 
     private const string InputHeader = "Входная заметка:\n";
     private const string CandidateHeaderPrefix = "\n\nЗаметка-кандидат «";
-    private const string CandidateHeaderSuffix = "»:«\n";
+    private const string CandidateHeaderSuffix = "»:\n";
     private const string CandidateFooter = "\n\nСвязана ли она по теме с входной заметкой? Ответ строго JSON.";
 
     private static readonly JsonSerializerOptions NdjsonOptions = new()
