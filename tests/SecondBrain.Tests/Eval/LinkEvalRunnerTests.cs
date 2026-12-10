@@ -49,17 +49,13 @@ private readonly ITestOutputHelper _output = output;
             MaxOutputTokens: 512,
             TimeoutSeconds: 60));
 
-        chatClient.ExtractAsync<EvalLlmSelection>(
+        chatClient.ExtractAsync<LlmKeepSelection>(
                 Arg.Any<string>(),
-                Arg.Do<string>(prompt => capturedUserPrompts.Add(prompt)),
+                Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
-            .Returns(new EvalLlmSelection(
-                Related: ["C1", "C99"],
-                Up: ["C99"],
-                DuplicateOf: "C99",
-                Action: "new"));
-        
+            .Returns(new LlmKeepSelection([1, 99]));
+
         chatClient.ExtractAsync<DedupArbitrationResponse>(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
@@ -328,16 +324,12 @@ private readonly ITestOutputHelper _output = output;
             .Returns(new float[] { 0.80f, 0.60f, 0.0f, 0.0f });
 
         var chatClient = Substitute.For<IChatClient>();
-        chatClient.ExtractAsync<EvalLlmSelection>(
+        chatClient.ExtractAsync<LlmKeepSelection>(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
-            .Returns(new EvalLlmSelection(
-                Related: ["10_Notes/Related.md"],
-                Up: [],
-                DuplicateOf: "10_Notes/Target.md", 
-                Action: "merge"));
+            .Returns(new LlmKeepSelection([1]));
 
         chatClient.ExtractAsync<DedupArbitrationResponse>(
                 Arg.Any<string>(),

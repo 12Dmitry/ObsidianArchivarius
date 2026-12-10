@@ -241,9 +241,9 @@ public sealed class DedupCascadeTests
         {
             var records = new[]
             {
-                new DedupPairRecord("c-below", "a.md", DedupCascade.GrayZoneFloor - 0.05, 3, 0.01, 0.0, false, "new"),
-                new DedupPairRecord("c-boundary", "b.md", DedupCascade.GrayZoneFloor, 1, 0.04, 0.75, true, "merge"),
-                new DedupPairRecord("c-above", "c.md", DedupCascade.AutoMergeCosineCeiling, 1, 0.10, 0.90, true, "merge")
+                new DedupPairRecord("c-below", "a.md", DedupCascade.GrayZoneFloor - 0.05, 3, 0.01, 0.0, false, "new", "test"),
+                new DedupPairRecord("c-boundary", "b.md", DedupCascade.GrayZoneFloor, 1, 0.04, 0.75, true, "merge", "test"),
+                new DedupPairRecord("c-above", "c.md", DedupCascade.AutoMergeCosineCeiling, 1, 0.10, 0.90, true, "merge", "test")
             };
 
             await DedupPairDataset.WriteAsync(path, records);

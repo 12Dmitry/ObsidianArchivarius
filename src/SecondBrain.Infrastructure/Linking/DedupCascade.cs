@@ -103,6 +103,9 @@ public sealed class DedupCascade
     public const string ArbitrationSchema =
         """{"type":"object","properties":{"action":{"type":"string","enum":["merge","new"]}},"required":["action"],"additionalProperties":false}""";
 
+    /// <summary>Таймаут одного вызова LLM-арбитража, секунд.</summary>
+    public const int ArbitrationTimeoutSeconds = 5;
+
     private const string ArbitrationSystemPrompt =
         "Ты — арбитр дубликатов заметок. Тебе дают две короткие записи (A — новая, B — кандидат). " +
         "Реши, это одна и та же мысль/запись или две разные записи. " +
@@ -114,11 +117,16 @@ public sealed class DedupCascade
 
     private readonly IChatRouter? _chatRouter;
     private readonly Action<string>? _log;
+    private readonly TimeProvider _timeProvider;
 
-    public DedupCascade(IChatRouter? chatRouter = null, Action<string>? log = null)
+    public DedupCascade(
+        IChatRouter? chatRouter = null,
+        Action<string>? log = null,
+        TimeProvider? timeProvider = null)
     {
         _chatRouter = chatRouter;
         _log = log;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>Сырой ответ LLM последнего арбитража (null, если арбитража не было).</summary>
@@ -211,8 +219,11 @@ public sealed class DedupCascade
 
         try
         {
+            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var timer = CreateTimeoutTimer(attemptCts);
+
             var response = await client
-                .ExtractAsync<DedupArbitrationResponse>(ArbitrationSystemPrompt, userPrompt, ArbitrationSchema, ct)
+                .ExtractAsync<DedupArbitrationResponse>(ArbitrationSystemPrompt, userPrompt, ArbitrationSchema, attemptCts.Token)
                 .ConfigureAwait(false);
 
             if (response is null || string.IsNullOrWhiteSpace(response.Action))
@@ -254,6 +265,27 @@ public sealed class DedupCascade
         _log?.Invoke($"[DedupCascade] arbitration fallback→new, case='{input.CaseId}': {error}");
         return new DedupCascadeDecision(
             DedupCascadeZone.GrayZone, "new", null, features, Arbitrated: true, RawResponse: null, ParseError: error);
+    }
+
+    private ITimer? CreateTimeoutTimer(CancellationTokenSource attemptCts)
+    {
+        return _timeProvider.CreateTimer(
+            static state => TryCancel((CancellationTokenSource)state!),
+            attemptCts,
+            TimeSpan.FromSeconds(ArbitrationTimeoutSeconds),
+            Timeout.InfiniteTimeSpan);
+    }
+
+    private static void TryCancel(CancellationTokenSource cts)
+    {
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Попытка уже завершилась — поздний тик игнорируем.
+        }
     }
 
     internal static string BuildArbitrationUserPrompt(DedupCascadeInput input, DedupCandidateFeatures candidate)
