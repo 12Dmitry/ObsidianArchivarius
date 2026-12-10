@@ -1,4 +1,4 @@
-using FluentAssertions;
+﻿using FluentAssertions;
 using NSubstitute;
 using SecondBrain.Core.Ports;
 using SecondBrain.Infrastructure.Linking;
@@ -272,7 +272,7 @@ public sealed class LlmTop5FilterTests
 
                 return new LlmKeepSelection([1]);
             });
-
+        
         var filter = new LlmTop5Filter(
             CreateRouter(client),
             options: new LlmTop5FilterOptions(MaxConcurrency: 2, TimeoutSeconds: 30));
