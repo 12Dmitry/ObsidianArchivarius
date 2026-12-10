@@ -46,3 +46,9 @@
 Безопасная запись, UnknownKeys, ManagedBlocks, откат    Полностью готово (P2–P3)        Чужие YAML-поля не теряются, updated не трогается без повода, ручные правки вне <!-- brain:X:begin/end --> неприкосновенны, мульти-операции откатываются целиком (WritePlanExecutor + JsonlWriteJournal).
 CLI (doctor / show / rebuild-index)     Следующий шаг (T4c-2)   Пока Program.cs — заглушка. Сделаем самописный диспетчер (~80 строк, без System.CommandLine).
 LLM, bge-m3, Eval/абляция, Insight      Дальше (P5–P8)  Пока нет локальных моделей (Ollama), векторного поиска vec0/RRF, контура метрик §8 (LinkEvalRunner) и сценария инсайтов.
+## Трек TC (track/tc-mentions2)
+- [x] Резолвер упоминаний вынесен из `LinkEvalRunner` в `src/SecondBrain.Infrastructure/Linking/MentionResolver.cs` (контракт `Resolve(inputText, retrievedTop10, corpusByPath)`); индекс алиасов строится один раз в конструкторе.
+- [x] Падежные формы полных имён: n-граммы 1–3 токена по основам `RuStemmer` + падежная основа для коротких имён; перекрытые под-спаны не резолвятся отдельно.
+- [x] Коллокации «прилагательное + существительное» из заголовков («ранний/поздний Витгенштейн») бьют униграмму по длине спана.
+- [x] Тесты: `tests/SecondBrain.Tests/Linking/MentionResolverTests.cs` (без Ollama).
+- [ ] Оффлайн-эвал: build+test и `eval` прогоняет пользователь; цель MentionAccuracy ≥ 0.95.
