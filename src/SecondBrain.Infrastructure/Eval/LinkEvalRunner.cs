@@ -20,6 +20,7 @@ using SecondBrain.Infrastructure.Indexing;
 using SecondBrain.Infrastructure.Linking;
 using SecondBrain.Infrastructure.Vault;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("SecondBrain.Tests")]
 namespace SecondBrain.Infrastructure.Eval;
 
 public sealed record EvalLlmSelection(
@@ -28,6 +29,13 @@ public sealed record EvalLlmSelection(
 [property: JsonPropertyName("duplicate_of")] string? DuplicateOf,
 [property: JsonPropertyName("action")] string? Action);
 
+/// <summary>Отчёт по одной конфигурации абляции LinkEval.</summary>
+/// <param name="Config">Конфигурация абляции (L / V / H / H+G / H+G+LLM).</param>
+/// <param name="Metrics">Legacy-метрики прогона: <see cref="LinkMetrics.LinkPrecisionAt5"/> здесь считается по общему знаменателю (gold Related + Up) и потому завышена относительно честной.</param>
+/// <param name="LinkPrecisionAt5Related">Честная метрика precision@5 только по gold Related (без up-карт): среднее по кейсам от <see cref="EvalReportWriter.ComputeLinkPrecisionAt5Related(IReadOnlyList{string}, LinkGold)"/>; знаменатель — кейсы с gold Related или непустым top-5, зеркально legacy-знаменателю LinkMetricsCalculator.</param>
+/// <param name="PromptTokens">Суммарная оценка токенов промптов конфигурации (0 без LLM).</param>
+/// <param name="PromptHash">SHA-256 промпт-пака (системный промпт + JSON-схема LLM-фильтра top-5); пустая строка без LLM.</param>
+/// <param name="RejectedHallucinations">Сколько порядковых номеров LLM вышло за пределы шортлиста 1..N (галлюцинации, отсечённые closed-world валидатором).</param>
 public sealed record LinkEvalConfigReport(
     AblationConfig Config,
     LinkMetrics Metrics,
@@ -91,9 +99,8 @@ double ElapsedMs);
 
 public sealed class LinkEvalRunner : ILinkEvalRunner
 {
-        private const string PromptPackName = "link-eval-v2";
-        private const int EmbedBatchSize = 128;
-    private const double LlmGreyZoneCosineFloor = 0.72;
+    private const string PromptPackName = "link-eval-v2";
+    private const int EmbedBatchSize = 128;
 
         private static readonly JsonSerializerOptions ReportJsonOptions = new()
     {
@@ -128,11 +135,11 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
     private readonly IEmbeddingClient? _embeddingClient;
     private readonly IChatRouter? _chatRouter;
     private readonly TimeProvider _timeProvider;
-        private readonly DedupCascade _dedupCascade;
-        private readonly LlmTop5Filter? _llmTop5Filter;
-        private readonly List<DedupPairRecord> _dedupPairs = new();
+    private readonly DedupCascade _dedupCascade;
+    private readonly LlmTop5Filter? _llmTop5Filter;
+    private readonly List<DedupPairRecord> _dedupPairs = new();
 
-        public LinkEvalRunner(
+    public LinkEvalRunner(
             string vaultRoot,
             IReadOnlyList<NoteDocument> corpus,
             IEmbeddingClient? embeddingClient = null,
@@ -148,7 +155,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
             _embeddingClient = embeddingClient;
             _chatRouter = chatRouter;
             _timeProvider = timeProvider ?? TimeProvider.System;
-            _dedupCascade = new DedupCascade(chatRouter);
+            _dedupCascade = new DedupCascade(_chatRouter, null, _timeProvider);
 
             if (chatRouter is not null)
             {
@@ -202,6 +209,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         var variantCache = new Dictionary<string, VariantIndexContext>(StringComparer.Ordinal);
         var queryVectorCache = new Dictionary<string, float[]>(StringComparer.Ordinal);
         var dedupCache = new Dictionary<(string Variant, string CaseId), IReadOnlyList<DedupCandidate>>();
+        var dedupPairKeys = new HashSet<(string CaseId, int VariantIndex)>();
         var configReports = new List<LinkEvalConfigReport>(configs.Count);
         var ablationResults = new List<AblationResult>(configs.Count);
         var traceEntries = new List<LinkCaseTraceEntry>(cases.Count * configs.Count);
@@ -215,7 +223,9 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 ct.ThrowIfCancellationRequested();
 
                 AblationConfig cfg = configs[c];
-                string variant = NormalizeVariant(cfg.ChunkTextVariant); //todo interesting
+                int variantOrdinal = c;
+                string configName = cfg.Name;
+                string variant = NormalizeVariant(cfg.ChunkTextVariant);
 
                 if (!variantCache.TryGetValue(variant, out VariantIndexContext? variantCtx))
                 {
@@ -263,7 +273,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                         .Take(10)
                         .ToList();
 
-                    IReadOnlyList<DedupCandidate> dedupCandidates = Array.Empty<DedupCandidate>();
+                    IReadOnlyList<DedupCandidateFeatures> dedupCandidates = Array.Empty<DedupCandidateFeatures>();
 
                     if (canUseVector)
                     {
@@ -272,6 +282,8 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             evalCase,
                             queryVectorCache,
                             dedupCache,
+                            retrievedTop10,
+                            corpusByPath,
                             ct).ConfigureAwait(false);
                     }
 
@@ -286,19 +298,14 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             new DedupCascadeInput(
                                 CaseId: evalCase.Id,
                                 NewText: evalCase.Input,
-                                NewTitle: null,      // заполните из NoteDocument, если доступен
-                                NewFolder: null,     // idem
-                                NewNoteType: null,   // idem
-                                Candidates: dedupCandidates
-                                    .Select((c, i) => new DedupCandidateFeatures(
-                                        Path: c.Path,
-                                        Title: c.Path,       // при наличии — реальный заголовок
-                                        Cosine: c.CosineScore,
-                                        RrfRank: i + 1))
-                                    .ToArray(),
+                                NewTitle: BuildPseudoTitle(evalCase.Input),
+                                NewFolder: null,
+                                NewNoteType: null,
+                                Candidates: dedupCandidates,
                                 GoldAction: evalCase.Gold.Action,
                                 GoldTarget: evalCase.Gold.DuplicateOf),
-                            ct).ConfigureAwait(false);
+                            allowArbitration: canUseLlm,
+                            ct: ct).ConfigureAwait(false);
 
                         arbitrated = cascadeDecision.Arbitrated;
 
@@ -308,12 +315,21 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             TopScore: cascadeDecision.Features.Cosine,
                             Margin: cascadeDecision.Features.MarginTop1Top2);
 
-                        _dedupPairs.Add(DedupPairDataset.FromDecision(
-                            new DedupCascadeInput(
-                                evalCase.Id, evalCase.Input, null, null, null,
-                                dedupCandidates.Select((c, i) => new DedupCandidateFeatures(c.Path, c.Path, c.CosineScore, i + 1)).ToArray(),
-                                evalCase.Gold.Action, evalCase.Gold.DuplicateOf),
-                            cascadeDecision));
+                        if (dedupPairKeys.Add((evalCase.Id, variantOrdinal)))
+                        {
+                            _dedupPairs.Add(DedupPairDataset.FromDecision(
+                                new DedupCascadeInput(
+                                    evalCase.Id,
+                                    evalCase.Input,
+                                    BuildPseudoTitle(evalCase.Input),
+                                    null,
+                                    null,
+                                    dedupCandidates,
+                                    evalCase.Gold.Action,
+                                    evalCase.Gold.DuplicateOf),
+                                cascadeDecision,
+                                configName));
+                        }
                     }
 
                     if (dedupDecision is not null)
@@ -347,6 +363,10 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             corpusByPath,
                             cfg.Graph);
 
+                        // Заголовки up-карт идут в промпт только как контекст ([type:map]),
+                        // в выбор keep они не входят и не меняются моделью.
+                        List<string> upMapTitles = SelectUpMapTitles(proposedUpMaps, corpusByPath);
+
                         IReadOnlyList<string> deterministicTop5 = SelectProposedLinksDeterministic(
                             retrievedTop10,
                             corpusByPath,
@@ -355,7 +375,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                         List<Top5Candidate> top5Candidates = BuildTop5Candidates(deterministicTop5, corpusByPath);
 
                         LlmTop5FilterResult primary = await _llmTop5Filter!
-                            .FilterAsync(evalCase.Input, top5Candidates, ct)
+                            .FilterAsync(evalCase.Input, top5Candidates, upMapTitles, ct)
                             .ConfigureAwait(false);
 
                         proposedLinks = primary.ProposedLinks;
@@ -366,11 +386,12 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             .Select(static n => n.ToString(CultureInfo.InvariantCulture))
                             .ToList();
                         totalPromptTokens += primary.PromptTokens;
+                        totalRejectedHallucinations += primary.RejectedOrdinals.Count;
 
                         if (i < stabilitySampleLimit)
                         {
                             LlmTop5FilterResult secondary = await _llmTop5Filter!
-                                .FilterAsync(evalCase.Input, top5Candidates, ct)
+                                .FilterAsync(evalCase.Input, top5Candidates, upMapTitles, ct)
                                 .ConfigureAwait(false);
 
                             secondRunProposedLinks = secondary.ProposedLinks;
@@ -419,7 +440,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                         Input: evalCase.Input,
                         Gold: evalCase.Gold,
                         RetrievedTop10: retrievedTop10,
-                        DedupTop5: dedupCandidates.Take(5).ToList(),
+                        DedupTop5: dedupCandidates.Take(5).Select(c => new DedupCandidate(c.Path, c.Cosine)).ToList(),
                         DedupDecision: dedupDecision,
                         ProposedLinks: proposedLinks,
                         ProposedUpMaps: proposedUpMaps,
@@ -438,10 +459,11 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 }
 
                 LinkMetrics metrics = LinkMetricsCalculator.Compute(caseEvaluations);
+                double linkPrecisionAt5Related = ComputeLinkPrecisionAt5RelatedAverage(caseEvaluations);
                 string cfgPromptHash = canUseLlm ? promptHash : string.Empty;
 
                 ablationResults.Add(new AblationResult(cfg, metrics, totalPromptTokens, cfgPromptHash));
-                configReports.Add(new LinkEvalConfigReport(cfg, metrics, metrics.LinkPrecisionAt5, totalPromptTokens, cfgPromptHash, totalRejectedHallucinations));
+                configReports.Add(new LinkEvalConfigReport(cfg, metrics, linkPrecisionAt5Related, totalPromptTokens, cfgPromptHash, totalRejectedHallucinations));
             }
 
             IReadOnlyList<ThresholdSweepPoint> dedupSweep = Array.Empty<ThresholdSweepPoint>();
@@ -473,12 +495,16 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                     {
                         ct.ThrowIfCancellationRequested();
                         LinkEvalCase evalCase = cases[i];
-                        IReadOnlyList<DedupCandidate> candidates = await GetOrComputeDedupCandidatesAsync(
+                        IReadOnlyList<DedupCandidateFeatures> featuresList = await GetOrComputeDedupCandidatesAsync(
                             sweepCtx,
                             evalCase,
                             queryVectorCache,
                             dedupCache,
+                            Array.Empty<string>(),
+                            corpusByPath,
                             ct).ConfigureAwait(false);
+
+                        var candidates = featuresList.Select(f => new DedupCandidate(f.Path, f.Cosine)).ToList();
 
                         string? goldDuplicate = string.IsNullOrWhiteSpace(evalCase.Gold.DuplicateOf)
                             ? null
@@ -501,7 +527,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
                     dedupSweep = LinkMetricsCalculator.SweepDedupThresholds(
                         sweepCases,
-                        minThreshold: 0.74,
+                        minThreshold: 0.62,
                         maxThreshold: 0.96,
                         step: 0.02,
                         marginDelta: sweepMarginDelta);
@@ -753,6 +779,35 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         string combined = $"{LlmTop5Filter.DefaultSystemPrompt}\n{LlmTop5Filter.JsonSchema}";
         byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(combined));
         return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Честная метрика LinkPrecisionAt5Related для одной конфигурации: среднее по кейсам
+    /// от <see cref="EvalReportWriter.ComputeLinkPrecisionAt5Related(IReadOnlyList{string}, LinkGold)"/>
+    /// (precision@5 строго по gold Related, без up-карт). Кейс участвует в знаменателе, если
+    /// у него есть gold Related или непустой предложенный top-5 — зеркально знаменателю
+    /// legacy-метрики LinkPrecisionAt5 в LinkMetricsCalculator.
+    /// </summary>
+    public static double ComputeLinkPrecisionAt5RelatedAverage(IReadOnlyList<LinkCaseEvaluation> cases)
+    {
+        ArgumentNullException.ThrowIfNull(cases);
+
+        double sum = 0.0;
+        int caseCount = 0;
+
+        foreach (LinkCaseEvaluation evaluation in cases)
+        {
+            List<string> proposedTop5 = evaluation.ProposedLinks.Take(5).ToList();
+            if (evaluation.Gold.Related.Length == 0 && proposedTop5.Count == 0)
+            {
+                continue;
+            }
+
+            caseCount++;
+            sum += EvalReportWriter.ComputeLinkPrecisionAt5Related(proposedTop5, evaluation.Gold);
+        }
+
+        return caseCount == 0 ? 0.0 : sum / caseCount;
     }
 
     private static string FormatTraceLog(LinkEvalReport report, IReadOnlyList<LinkCaseTraceEntry> entries)
@@ -1145,61 +1200,92 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         variantCtx.VectorsComputed = true;
     }
 
-    private async Task<IReadOnlyList<DedupCandidate>> GetOrComputeDedupCandidatesAsync(
+    private async Task<IReadOnlyList<DedupCandidateFeatures>> GetOrComputeDedupCandidatesAsync(
         VariantIndexContext variantCtx,
         LinkEvalCase evalCase,
         Dictionary<string, float[]> queryVectorCache,
         Dictionary<(string Variant, string CaseId), IReadOnlyList<DedupCandidate>> dedupCache,
+        IReadOnlyList<string> retrievedTop10,
+        IReadOnlyDictionary<string, NoteDocument> corpusByPath,
         CancellationToken ct)
     {
         var cacheKey = (variantCtx.Variant, evalCase.Id);
-        if (dedupCache.TryGetValue(cacheKey, out IReadOnlyList<DedupCandidate>? cached))
+        if (!dedupCache.TryGetValue(cacheKey, out IReadOnlyList<DedupCandidate>? cached))
         {
-            return cached;
-        }
-
-        if (_embeddingClient is null || variantCtx.ChunkVectors.Count == 0)
-        {
-            dedupCache[cacheKey] = Array.Empty<DedupCandidate>();
-            return Array.Empty<DedupCandidate>();
-        }
-
-        if (!queryVectorCache.TryGetValue(evalCase.Input, out float[]? queryVector))
-        {
-            float[] rawQuery = await _embeddingClient.EmbedQueryAsync(evalCase.Input, ct).ConfigureAwait(false);
-            queryVector = NormalizeL2(rawQuery);
-            queryVectorCache[evalCase.Input] = queryVector;
-        }
-
-        if (queryVector.Length == 0)
-        {
-            dedupCache[cacheKey] = Array.Empty<DedupCandidate>();
-            return Array.Empty<DedupCandidate>();
-        }
-
-        var bestByPath = new Dictionary<string, double>(StringComparer.Ordinal);
-        foreach ((string path, float[] chunkVec) in variantCtx.ChunkVectors)
-        {
-            if (chunkVec.Length != queryVector.Length)
+            if (_embeddingClient is null || variantCtx.ChunkVectors.Count == 0)
             {
-                continue;
+                dedupCache[cacheKey] = Array.Empty<DedupCandidate>();
+                cached = Array.Empty<DedupCandidate>();
             }
-
-            double cos = DotProduct(queryVector, chunkVec);
-            if (!bestByPath.TryGetValue(path, out double existing) || cos > existing)
+            else
             {
-                bestByPath[path] = cos;
+                if (!queryVectorCache.TryGetValue(evalCase.Input, out float[]? queryVector))
+                {
+                    float[] rawQuery = await _embeddingClient.EmbedQueryAsync(evalCase.Input, ct).ConfigureAwait(false);
+                    queryVector = NormalizeL2(rawQuery);
+                    queryVectorCache[evalCase.Input] = queryVector;
+                }
+
+                if (queryVector.Length == 0)
+                {
+                    dedupCache[cacheKey] = Array.Empty<DedupCandidate>();
+                    cached = Array.Empty<DedupCandidate>();
+                }
+                else
+                {
+                    var bestByPath = new Dictionary<string, double>(StringComparer.Ordinal);
+                    foreach ((string path, float[] chunkVec) in variantCtx.ChunkVectors)
+                    {
+                        if (chunkVec.Length != queryVector.Length)
+                        {
+                            continue;
+                        }
+
+                        double cos = DotProduct(queryVector, chunkVec);
+                        if (!bestByPath.TryGetValue(path, out double existing) || cos > existing)
+                        {
+                            bestByPath[path] = cos;
+                        }
+                    }
+
+                    IReadOnlyList<DedupCandidate> sorted = bestByPath
+                        .OrderByDescending(static kvp => kvp.Value)
+                        .ThenBy(static kvp => kvp.Key, StringComparer.Ordinal)
+                        .Select(static kvp => new DedupCandidate(kvp.Key, kvp.Value))
+                        .ToList();
+
+                    dedupCache[cacheKey] = sorted;
+                    cached = sorted;
+                }
             }
         }
 
-        IReadOnlyList<DedupCandidate> sorted = bestByPath
-            .OrderByDescending(static kvp => kvp.Value)
-            .ThenBy(static kvp => kvp.Key, StringComparer.Ordinal)
-            .Select(static kvp => new DedupCandidate(kvp.Key, kvp.Value))
-            .ToList();
+        var result = new List<DedupCandidateFeatures>(cached.Count);
+        for (int cp = 0; cp < cached.Count; cp++)
+        {
+            var cand = cached[cp];
+            int cosinePosition = cp + 1;
+            string normPath = NormalizePath(cand.Path);
+            int rrfIndex = ((IList<string>)retrievedTop10).IndexOf(normPath);
+            int rrfRank = rrfIndex >= 0 ? rrfIndex + 1 : retrievedTop10.Count + cosinePosition;
 
-        dedupCache[cacheKey] = sorted;
-        return sorted;
+            corpusByPath.TryGetValue(normPath, out NoteDocument? doc);
+            string title = doc?.Metadata.Title ?? Path.GetFileNameWithoutExtension(cand.Path);
+            string? folder = doc != null ? Path.GetDirectoryName(cand.Path)?.Replace('\\', '/') : null;
+            string? noteType = doc?.Metadata.Type.ToString();
+            string? snippet = doc != null ? TruncateText(doc.Body ?? string.Empty, 180) : null;
+
+            result.Add(new DedupCandidateFeatures(
+                Path: cand.Path,
+                Title: title,
+                Cosine: cand.CosineScore,
+                RrfRank: rrfRank,
+                Folder: folder,
+                NoteType: noteType,
+                Snippet: snippet));
+        }
+
+        return result;
     }
 
     private static List<string> SelectProposedLinksDeterministic(
@@ -1298,6 +1384,24 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         }
 
         return upMaps;
+    }
+
+    /// <summary>
+    /// Заголовки up-карт для контекста промпта LLM-фильтра top-5: в выбор keep они не входят
+    /// и подсвечиваются маркером <c>[type:map]</c> (см. <see cref="LlmTop5Filter.BuildUserPrompt"/>).
+    /// </summary>
+    private static List<string> SelectUpMapTitles(
+        IReadOnlyList<string> upMaps,
+        IReadOnlyDictionary<string, NoteDocument> corpusByPath)
+    {
+        var titles = new List<string>(upMaps.Count);
+        foreach (string path in upMaps)
+        {
+            corpusByPath.TryGetValue(path, out NoteDocument? doc);
+            titles.Add(doc?.Metadata.Title ?? Path.GetFileNameWithoutExtension(path));
+        }
+
+        return titles;
     }
 
     private static Dictionary<string, string> ResolveMentionsDeterministic(
@@ -1841,6 +1945,27 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         }
 
         return collapsed[..maxLength].TrimEnd() + "...";
+    }
+
+    internal static string BuildPseudoTitle(string inputText)
+    {
+        if (string.IsNullOrWhiteSpace(inputText))
+        {
+            return string.Empty;
+        }
+
+        string text = inputText.Trim();
+        int dotIndex = text.IndexOf('.');
+        if (dotIndex >= 0)
+        {
+            if (dotIndex == text.Length - 1 || char.IsWhiteSpace(text[dotIndex + 1]))
+            {
+                text = text[..dotIndex];
+            }
+        }
+
+        string collapsed = CollapseSpaces(text).Trim();
+        return collapsed.Length <= 80 ? collapsed : collapsed[..80].TrimEnd();
     }
 
     private static string CollapseSpaces(string text)

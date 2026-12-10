@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/SecondBrain.Core/SecondBrain.Core.csproj" />
+  <Project Path="src/SecondBrain.Infrastructure/SecondBrain.Infrastructure.csproj" />
+  <Project Path="src/SecondBrain.Cli/SecondBrain.Cli.csproj" />
+  <Project Path="tests/SecondBrain.Tests/SecondBrain.Tests.csproj" />
+  <Project Path="tests/SecondBrain.Tests.Live/SecondBrain.Tests.Live.csproj" />
+</Solution>

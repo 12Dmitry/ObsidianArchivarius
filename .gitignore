@@ -6,7 +6,4 @@ riderModule.iml
 .env
 .brain/
 .idea/
-*.sln
-*.slnx
-core.cs
-Program.cs
+*.DotSettings.user

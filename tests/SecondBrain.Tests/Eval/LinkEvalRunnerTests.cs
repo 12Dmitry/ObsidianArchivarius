@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -25,6 +26,7 @@ public sealed class LinkEvalRunnerTests(ITestOutputHelper output)
 {
 private static readonly DateTimeOffset BaseNow = new(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
 private readonly ITestOutputHelper _output = output;
+private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     [Fact]
     public async Task RunAsync_RunsFiveAblationConfigs_ReusesVectors_RejectsOutOfCandidateLinks_AndWritesReports()
@@ -49,17 +51,15 @@ private readonly ITestOutputHelper _output = output;
             MaxOutputTokens: 512,
             TimeoutSeconds: 60));
 
-        chatClient.ExtractAsync<EvalLlmSelection>(
+        // LLM-контур идёт через LlmKeepSelection (closed world, {"keep":[номера 1..N]});
+        // 99 — вне диапазона шортлиста, валидатор обязан его отсечь и посчитать.
+        chatClient.ExtractAsync<LlmKeepSelection>(
                 Arg.Any<string>(),
                 Arg.Do<string>(prompt => capturedUserPrompts.Add(prompt)),
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
-            .Returns(new EvalLlmSelection(
-                Related: ["C1", "C99"],
-                Up: ["C99"],
-                DuplicateOf: "C99",
-                Action: "new"));
-        
+            .Returns(new LlmKeepSelection([1, 99]));
+
         chatClient.ExtractAsync<DedupArbitrationResponse>(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
@@ -107,13 +107,24 @@ private readonly ITestOutputHelper _output = output;
         vector.Metrics.FalseSplits.Should().Be(0);
         hybrid.Metrics.FalseMerges.Should().Be(0);
 
-        // Closed-world linking: hallucinated "C99" is strictly rejected; OutOfCandidateLinks == 0.
+        // Closed-world linking: out-of-range ordinal 99 is rejected by the validator; OutOfCandidateLinks == 0.
         hybridGraphLlm.Metrics.OutOfCandidateLinks.Should().Be(0);
         hybridGraphLlm.Metrics.ArbitrationRate.Should().BeGreaterThan(0.0);
         hybridGraphLlm.Metrics.StabilityJaccard.Should().Be(1.0);
         hybridGraphLlm.PromptTokens.Should().BeGreaterThan(0);
         hybridGraphLlm.PromptHash.Should().HaveLength(64);
+
+        // Захват промптов LlmKeepSelection: шортлист закрытого мира в формате «N. <title> — <выжимка>».
         capturedUserPrompts.Should().NotBeEmpty();
+        capturedUserPrompts.Should().OnlyContain(p => p.Contains("Входная заметка:", StringComparison.Ordinal));
+        capturedUserPrompts.Should().OnlyContain(p => p.Contains("Кандидаты:", StringComparison.Ordinal));
+        capturedUserPrompts.Should().OnlyContain(p => p
+            .Split('\n')
+            .Where(line => line.Length > 0 && char.IsDigit(line[0]))
+            .All(line => ShortlistLineRegex.IsMatch(line)));
+
+        // Заголовки up-карт попадают в промпт только как контекст с маркером [type:map]
+        // (назначаются кодом, в выбор keep не входят).
         capturedUserPrompts.Should().Contain(p => p.Contains("[type:map]", StringComparison.Ordinal));
 
         // Reports and detailed trace logs persisted atomically under .brain/eval/.
@@ -146,7 +157,7 @@ private readonly ITestOutputHelper _output = output;
         report.DedupStats!.MergeCount.Should().Be(1);
         report.DedupStats.NewCount.Should().Be(3);
         report.DedupSweep.Select(p => p.Threshold).Should().BeEquivalentTo(
-            [0.74, 0.76, 0.78, 0.80, 0.82, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94, 0.96]);
+            [0.62, 0.64, 0.66, 0.68, 0.70, 0.72, 0.74, 0.76, 0.78, 0.80, 0.82, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94, 0.96]);
         report.Results.Single(r => r.Config.Name == "H+G+LLM").RejectedHallucinations.Should().BeGreaterThan(0);
 
         string mdText = await File.ReadAllTextAsync(runner.LastReportMarkdownPath!);
@@ -157,7 +168,7 @@ private readonly ITestOutputHelper _output = output;
         string traceLogText = await File.ReadAllTextAsync(runner.LastTraceLogPath!);
         traceLogText.Should().Contain("CONFIG: H+G+LLM");
         traceLogText.Should().Contain("LLM RawResponse:");
-        traceLogText.Should().Contain("LLM RejectedOutOfCandidateTokens: [C99");
+        traceLogText.Should().Contain("LLM RejectedOutOfCandidateTokens: [99");
     }
 
     [Fact]
@@ -328,16 +339,12 @@ private readonly ITestOutputHelper _output = output;
             .Returns(new float[] { 0.80f, 0.60f, 0.0f, 0.0f });
 
         var chatClient = Substitute.For<IChatClient>();
-        chatClient.ExtractAsync<EvalLlmSelection>(
+        chatClient.ExtractAsync<LlmKeepSelection>(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
-            .Returns(new EvalLlmSelection(
-                Related: ["10_Notes/Related.md"],
-                Up: [],
-                DuplicateOf: "10_Notes/Target.md", 
-                Action: "merge"));
+            .Returns(new LlmKeepSelection([1]));
 
         chatClient.ExtractAsync<DedupArbitrationResponse>(
                 Arg.Any<string>(),
@@ -502,6 +509,49 @@ private readonly ITestOutputHelper _output = output;
         cmpOut.Should().Contain("OutOfCandidateLinks");
 
         await PersistCliEvalLogsAsync(evalDir, nameof(CliApp_EvalOfflineAndCompareCommands_SucceedWithTempVault));
+    }
+
+    [Fact]
+    public void ComputeLinkPrecisionAt5RelatedAverage_OnlyCountsGoldRelated_WithLegacyStyleDenominator()
+    {
+        LinkGold goldRelated = new(
+            Related: ["notes/rel1.md", "notes/rel2.md"],
+            Up: ["notes/up1.md"],
+            HardNegatives: [],
+            DuplicateOf: null,
+            Mentions: new Dictionary<string, string>(),
+            Action: "new");
+
+        LinkGold goldUpOnly = new(
+            Related: [],
+            Up: ["notes/up1.md"],
+            HardNegatives: [],
+            DuplicateOf: null,
+            Mentions: new Dictionary<string, string>(),
+            Action: "new");
+
+        List<LinkCaseEvaluation> cases =
+        [
+            // 2 попадания из 5 по gold Related; up-карта в числитель не идёт.
+            CreateEvaluation("c-related", goldRelated, ["notes/rel1.md", "notes/up1.md", "notes/rel2.md", "notes/other.md", "notes/other2.md"]),
+            // Gold Related пуст, но top-5 непустой → кейс участвует в знаменателе со значением 0.
+            CreateEvaluation("c-up-only", goldUpOnly, ["notes/up1.md", "notes/other.md"]),
+            // Gold Related есть, но ничего не предложено → участвует со значением 0.
+            CreateEvaluation("c-empty-proposal", goldRelated, []),
+            // Ни gold Related, ни предложений → кейс НЕ участвует в знаменателе.
+            CreateEvaluation("c-both-empty", goldUpOnly, [])
+        ];
+
+        double average = LinkEvalRunner.ComputeLinkPrecisionAt5RelatedAverage(cases);
+
+        // (2/5 + 0 + 0) / 3 — знаменатель зеркален legacy LinkPrecisionAt5.
+        average.Should().BeApproximately(2.0 / 5.0 / 3.0, 1e-9);
+    }
+
+    [Fact]
+    public void ComputeLinkPrecisionAt5RelatedAverage_EmptyCaseList_ReturnsZero()
+    {
+        LinkEvalRunner.ComputeLinkPrecisionAt5RelatedAverage([]).Should().Be(0.0);
     }
 
     private async Task PersistTestTraceAsync(LinkEvalRunner runner, string testName)
@@ -723,6 +773,21 @@ private readonly ITestOutputHelper _output = output;
 
         return Enum.GetValues<NoteType>().First(t => t != NoteType.Diary);
     }
+
+    private static LinkCaseEvaluation CreateEvaluation(string caseId, LinkGold gold, IReadOnlyList<string> proposedLinks)
+        => new(
+            caseId,
+            gold,
+            RetrievedTop10: proposedLinks,
+            ProposedLinks: proposedLinks,
+            ProposedUpMaps: Array.Empty<string>(),
+            ResolvedMentions: new Dictionary<string, string>(),
+            PredictedAction: "new",
+            PredictedDuplicateTarget: null,
+            OutOfCandidateCount: 0,
+            SecondRunProposedLinks: null,
+            Arbitrated: false,
+            ElapsedMs: 1.0);
 
     private sealed class DeterministicTopicEmbeddingClient : IEmbeddingClient
     {

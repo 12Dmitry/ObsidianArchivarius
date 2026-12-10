@@ -20,7 +20,8 @@ public sealed record Top5Candidate(
 
 public sealed record LlmTop5FilterRequest(
     string InputText,
-    IReadOnlyList<Top5Candidate> Candidates);
+    IReadOnlyList<Top5Candidate> Candidates,
+    IReadOnlyList<string>? UpMapTitles = null);
 
 public sealed record LlmTop5FilterOptions(
     int MaxConcurrency = 1,
@@ -46,7 +47,8 @@ public sealed record LlmKeepSelection(
 /// LLM получает входную заметку (~200 символов) и ровно 5 строк кандидатов и возвращает
 /// строго <c>{"keep":[номера 1..5]}</c>. Любой отказ (пустой/битый JSON, все номера вне
 /// диапазона, исключение, таймаут 5 с per-attempt) откатывается на детерминированный
-/// top-5 H+G. Поля <c>up</c> и <c>mentions</c> в LLM не передаются и не меняются.
+/// top-5 H+G. Поля <c>up</c> и <c>mentions</c> в LLM не передаются и не меняются; заголовки
+/// up-карт попадают в промпт только как контекст с маркером <c>[type:map]</c> и в выбор keep не входят.
 /// </summary>
 public sealed class LlmTop5Filter
 {
@@ -145,11 +147,12 @@ public sealed class LlmTop5Filter
     public Task<LlmTop5FilterResult> FilterAsync(
         string inputText,
         IReadOnlyList<Top5Candidate> candidates,
+        IReadOnlyList<string>? upMapTitles = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(inputText);
         ArgumentNullException.ThrowIfNull(candidates);
-        return FilterOneAsync(new LlmTop5FilterRequest(inputText, candidates), ct);
+        return FilterOneAsync(new LlmTop5FilterRequest(inputText, candidates, upMapTitles), ct);
     }
 
     /// <summary>Параллельный батч: <see cref="LlmTop5FilterOptions.MaxConcurrency"/> ограничивает одновременные вызовы.</summary>
@@ -183,7 +186,10 @@ public sealed class LlmTop5Filter
         return results;
     }
 
-    public string BuildUserPrompt(string inputText, IReadOnlyList<Top5Candidate> candidates)
+    public string BuildUserPrompt(
+        string inputText,
+        IReadOnlyList<Top5Candidate> candidates,
+        IReadOnlyList<string>? upMapTitles = null)
     {
         ArgumentNullException.ThrowIfNull(candidates);
 
@@ -196,6 +202,16 @@ public sealed class LlmTop5Filter
         foreach (string line in BuildCandidateLines(candidates))
         {
             sb.AppendLine(line);
+        }
+
+        if (upMapTitles is { Count: > 0 })
+        {
+            sb.AppendLine();
+            sb.AppendLine("Контекст иерархии (up-карты; назначаются кодом, в выбор keep не входят):");
+            foreach (string mapTitle in upMapTitles)
+            {
+                sb.AppendLine($"- [type:map] {TruncateDeterministic(mapTitle, 80)}");
+            }
         }
 
         return sb.ToString();
@@ -223,7 +239,7 @@ public sealed class LlmTop5Filter
 
         List<string> fallbackLinks = ordered.Select(static c => c.Path).ToList();
         IReadOnlyList<string> candidateLines = BuildCandidateLines(ordered);
-        string userPrompt = BuildUserPrompt(request.InputText, ordered);
+        string userPrompt = BuildUserPrompt(request.InputText, ordered, request.UpMapTitles);
         int promptTokens = EstimateTokens(SystemPrompt) + EstimateTokens(userPrompt) + EstimateTokens(JsonSchema);
 
         if (ordered.Count == 0)
