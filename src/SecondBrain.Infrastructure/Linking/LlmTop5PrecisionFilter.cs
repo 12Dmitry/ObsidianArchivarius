@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -28,7 +28,9 @@ public sealed record LlmTop5FilterOptions(
     int TimeoutSeconds = 5,
     int MaxInputChars = 200,
     int MaxSummaryChars = 180,
-    string? SystemPromptOverride = null);
+    string? SystemPromptOverride = null,
+    int MaxTitleChars = 60,
+    int MaxUserPromptChars = 500);
 
 public sealed record LlmTop5FilterResult(
     IReadOnlyList<string> ProposedLinks,
@@ -39,45 +41,66 @@ public sealed record LlmTop5FilterResult(
     IReadOnlyList<int> RejectedOrdinals,
     IReadOnlyList<string> CandidateLines);
 
-public sealed record LlmKeepSelection(
-    [property: JsonPropertyName("keep")] int[]? Keep);
+/// <summary>
+/// Ответ одного по-кандидатного бинарного вызова LLM: связан ли данный кандидат со входной
+/// заметкой. JSON-схема допускает строго <c>{"related":true|false}</c>.
+/// </summary>
+public sealed record LlmRelatedVerdict(
+    [property: JsonPropertyName("related")] bool? Related);
 
 /// <summary>
-/// ТРЕК A. LLM как узкий precision-фильтр top-5 Related-кандидатов.
-/// LLM получает входную заметку (~200 символов) и ровно 5 строк кандидатов и возвращает
-/// строго <c>{"keep":[номера 1..5]}</c>. Любой отказ (пустой/битый JSON, все номера вне
-/// диапазона, исключение, таймаут 5 с per-attempt) откатывается на детерминированный
-/// top-5 H+G. Поля <c>up</c> и <c>mentions</c> в LLM не передаются и не меняются; заголовки
-/// up-карт попадают в промпт только как контекст с маркером <c>[type:map]</c> и в выбор keep не входят.
+/// ТРЕК TA2. LLM как узкий precision-фильтр top-5 Related-кандидатов в по-кандидатном
+/// режиме (решение проекта: сравниваем каждую заметку в отдельности, не пачкой —
+/// максимально простая задача для 7B-модели; анти-паттерн 2026-11-27 давал 74% пустых
+/// ответов на широком промпте). На каждого кандидата — ОДИН короткий бинарный вызов
+/// <c>ExtractAsync&lt;LlmRelatedVerdict&gt;</c> (профиль "extract", T=0.15): входная заметка
+/// до 200 символов, заметка-кандидат «Title» с выжимкой до 180 символов без YAML и тегов,
+/// ответ строго {"related":true} или {"related":false}.
+/// Fallback ПО-КАНДИДАТНО: пустой ответ / битый JSON / Related=null / исключение /
+/// таймаут 5 с per-attempt → кандидат СОХРАНЯЕТСЯ (паритет с H+G по-кандидатно);
+/// полный отказ LLM = побитовый детерминированный top-5 H+G
+/// (<see cref="LlmTop5FilterResult.UsedFallback"/> = true).
+/// <see cref="LlmTop5FilterResult.RejectedOrdinals"/> — кандидаты, которые LLM явно
+/// отклонил (related=false). Поля up и mentions в LLM не передаются и не меняются;
+/// заголовки up-карт не входят в короткий по-кандидатный промпт (параметр upMapTitles
+/// сохранён для совместимости контракта раннера). MaxConcurrency ограничивает
+/// одновременные LLM-вызовы глобально — и по кандидатам одного кейса, и между кейсами
+/// FilterBatchAsync (по умолчанию 1 — локальная Ollama с OLLAMA_NUM_PARALLEL=1).
 /// </summary>
 public sealed class LlmTop5Filter
 {
     // Канонический промпт лежит в 90_Meta/Prompts/linking/filter_top5.md; здесь — встроенный fallback.
     public const string DefaultSystemPrompt = """
         Ты — строгий фильтр связей базы знаний.
-        Даны входная заметка и кандидаты 1..N.
-        Верни JSON {"keep":[номера]} — только тематически связанные с входом.
-        Исключай контрастных двойников (другая система/технология/тезис при совпадении терминов).
-        Новых целей не добавляй. Если ничего не подходит — {"keep":[]}.
+        Даны две короткие записи: входная заметка и заметка-кандидат.
+        Связанной считается заметка, развивающая ту же тему, технологию или тезис.
+        Контрастные двойники — другая система, технология, персона или период при частичном совпадении терминов — НЕ связаны.
+        Ответ строго JSON: {"related":true} или {"related":false}.
         """;
 
     public const string JsonSchema = """
         {
           "type": "object",
           "properties": {
-            "keep": { "type": "array", "items": { "type": "integer" } }
+            "related": { "type": "boolean" }
           },
-          "required": ["keep"],
+          "required": ["related"],
           "additionalProperties": false
         }
         """;
 
     public const string PromptRelativePath = "90_Meta/Prompts/linking/filter_top5.md";
 
-    private static readonly JsonSerializerOptions DiagnosticsJsonOptions = new()
+    private const string InputHeader = "Входная заметка:\n";
+    private const string CandidateHeaderPrefix = "\n\nЗаметка-кандидат «";
+    private const string CandidateHeaderSuffix = "»:«\n";
+    private const string CandidateFooter = "\n\nСвязана ли она по теме с входной заметкой? Ответ строго JSON.";
+
+    private static readonly JsonSerializerOptions NdjsonOptions = new()
     {
         WriteIndented = false,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
     private readonly IChatRouter _chatRouter;
@@ -152,10 +175,13 @@ public sealed class LlmTop5Filter
     {
         ArgumentNullException.ThrowIfNull(inputText);
         ArgumentNullException.ThrowIfNull(candidates);
-        return FilterOneAsync(new LlmTop5FilterRequest(inputText, candidates, upMapTitles), ct);
+        return FilterWithGateAsync(new LlmTop5FilterRequest(inputText, candidates, upMapTitles), ct);
     }
 
-    /// <summary>Параллельный батч: <see cref="LlmTop5FilterOptions.MaxConcurrency"/> ограничивает одновременные вызовы.</summary>
+    /// <summary>
+    /// Параллельный батч: <see cref="LlmTop5FilterOptions.MaxConcurrency"/> ограничивает одновременные
+    /// LLM-вызовы глобально — и по кандидатам внутри одного запроса, и между запросами батча.
+    /// </summary>
     public async Task<IReadOnlyList<LlmTop5FilterResult>> FilterBatchAsync(
         IReadOnlyList<LlmTop5FilterRequest> requests,
         CancellationToken ct = default)
@@ -168,53 +194,61 @@ public sealed class LlmTop5Filter
 
         ct.ThrowIfCancellationRequested();
 
+        using var gate = new SemaphoreSlim(_options.MaxConcurrency, _options.MaxConcurrency);
         var results = new LlmTop5FilterResult[requests.Count];
-        var parallelOptions = new ParallelOptions
+        var tasks = new Task[requests.Count];
+
+        for (int i = 0; i < requests.Count; i++)
         {
-            MaxDegreeOfParallelism = _options.MaxConcurrency,
-            CancellationToken = ct
-        };
+            int index = i;
+            tasks[index] = RunRequestAsync(requests[index], results, index, gate, ct);
+        }
 
-        await Parallel.ForEachAsync(
-            Enumerable.Range(0, requests.Count),
-            parallelOptions,
-            async (index, token) =>
-            {
-                results[index] = await FilterOneAsync(requests[index], token).ConfigureAwait(false);
-            }).ConfigureAwait(false);
-
+        await Task.WhenAll(tasks).ConfigureAwait(false);
         return results;
     }
 
-    public string BuildUserPrompt(
-        string inputText,
-        IReadOnlyList<Top5Candidate> candidates,
-        IReadOnlyList<string>? upMapTitles = null)
+    /// <summary>
+    /// Юзер-промпт одного бинарного вызова: Входная заметка (до MaxInputChars символов),
+    /// затем Заметка-кандидат «Title» (до MaxTitleChars) с выжимкой до MaxSummaryChars
+    /// (YAML-шапка срезается StripFrontMatter) и финальный вопрос о тематической
+    /// связанности. Детерминированно укладывается в MaxUserPromptChars (по умолчанию
+    /// 500 символов на один вызов).
+    /// </summary>
+    public string BuildUserPrompt(string inputText, Top5Candidate candidate)
     {
-        ArgumentNullException.ThrowIfNull(candidates);
+        ArgumentNullException.ThrowIfNull(candidate);
 
-        var sb = new StringBuilder();
-        sb.Append("Входная заметка: ");
-        sb.Append(TruncateDeterministic(inputText, _options.MaxInputChars));
-        sb.AppendLine();
-        sb.AppendLine("Кандидаты:");
+        string input = TruncateDeterministic(inputText, _options.MaxInputChars);
+        string title = TruncateDeterministic(candidate.Title, _options.MaxTitleChars);
+        string summary = BuildExcerpt(candidate.Text, _options.MaxSummaryChars);
 
-        foreach (string line in BuildCandidateLines(candidates))
+        int fixedLength =
+            InputHeader.Length +
+            CandidateHeaderPrefix.Length +
+            CandidateHeaderSuffix.Length +
+            CandidateFooter.Length +
+            input.Length +
+            title.Length;
+
+        int summaryBudget = _options.MaxUserPromptChars - fixedLength;
+        if (summary.Length > summaryBudget)
         {
-            sb.AppendLine(line);
+            summary = summaryBudget <= 0 ? string.Empty : TruncateDeterministic(summary, summaryBudget);
         }
 
-        if (upMapTitles is { Count: > 0 })
-        {
-            sb.AppendLine();
-            sb.AppendLine("Контекст иерархии (up-карты; назначаются кодом, в выбор keep не входят):");
-            foreach (string mapTitle in upMapTitles)
-            {
-                sb.AppendLine($"- [type:map] {TruncateDeterministic(mapTitle, 80)}");
-            }
-        }
+        string prompt = string.Concat(
+            InputHeader,
+            input,
+            CandidateHeaderPrefix,
+            title,
+            CandidateHeaderSuffix,
+            summary,
+            CandidateFooter);
 
-        return sb.ToString();
+        return prompt.Length <= _options.MaxUserPromptChars
+            ? prompt
+            : TruncateDeterministic(prompt, _options.MaxUserPromptChars);
     }
 
     public IReadOnlyList<string> BuildCandidateLines(IReadOnlyList<Top5Candidate> candidates)
@@ -232,15 +266,32 @@ public sealed class LlmTop5Filter
         return lines;
     }
 
-    private async Task<LlmTop5FilterResult> FilterOneAsync(LlmTop5FilterRequest request, CancellationToken ct)
+    private async Task<LlmTop5FilterResult> FilterWithGateAsync(LlmTop5FilterRequest request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        using var gate = new SemaphoreSlim(_options.MaxConcurrency, _options.MaxConcurrency);
+        return await FilterOneAsync(request, gate, ct).ConfigureAwait(false);
+    }
+
+    private async Task RunRequestAsync(
+        LlmTop5FilterRequest request,
+        LlmTop5FilterResult[] results,
+        int index,
+        SemaphoreSlim gate,
+        CancellationToken ct)
+    {
+        results[index] = await FilterOneAsync(request, gate, ct).ConfigureAwait(false);
+    }
+
+    private async Task<LlmTop5FilterResult> FilterOneAsync(
+        LlmTop5FilterRequest request,
+        SemaphoreSlim gate,
+        CancellationToken ct)
     {
         IReadOnlyList<Top5Candidate> candidates = request.Candidates ?? Array.Empty<Top5Candidate>();
         List<Top5Candidate> ordered = candidates.OrderBy(static c => c.Ordinal).ToList();
-
-        List<string> fallbackLinks = ordered.Select(static c => c.Path).ToList();
         IReadOnlyList<string> candidateLines = BuildCandidateLines(ordered);
-        string userPrompt = BuildUserPrompt(request.InputText, ordered, request.UpMapTitles);
-        int promptTokens = EstimateTokens(SystemPrompt) + EstimateTokens(userPrompt) + EstimateTokens(JsonSchema);
 
         if (ordered.Count == 0)
         {
@@ -251,68 +302,75 @@ public sealed class LlmTop5Filter
                 UsedFallback: false,
                 RawResponse: null,
                 ParseError: null,
-                PromptTokens: promptTokens,
+                PromptTokens: 0,
                 RejectedOrdinals: Array.Empty<int>(),
                 CandidateLines: candidateLines);
         }
 
-        string? rawResponse = null;
-        string? parseError = null;
-        var rejected = new List<int>();
-        List<string>? kept = null;
-        bool timedOut = false;
-
-        try
+        var verdicts = new CandidateVerdict[ordered.Count];
+        var tasks = new Task[ordered.Count];
+        for (int i = 0; i < ordered.Count; i++)
         {
-            IChatClient client = _chatRouter.Resolve("extract");
+            Top5Candidate candidate = ordered[i];
+            int index = i;
+            tasks[index] = JudgeCandidateAsync(request.InputText, candidate, verdicts, index, gate, ct);
+        }
 
-            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            using var timer = CreateTimeoutTimer(attemptCts);
+        await Task.WhenAll(tasks).ConfigureAwait(false);
 
-            LlmKeepSelection? selection;
-            try
+        var proposedLinks = new List<string>(ordered.Count);
+        var rejectedOrdinals = new List<int>();
+        var rawLines = new List<string>(ordered.Count);
+        var errors = new List<string>();
+        var seenPaths = new HashSet<string>(StringComparer.Ordinal);
+        int successfulVerdicts = 0;
+        int promptTokens = 0;
+
+        foreach (CandidateVerdict verdict in verdicts)
+        {
+            promptTokens += verdict.PromptTokens;
+
+            if (verdict.Related is bool related)
             {
-                selection = await client
-                    .ExtractAsync<LlmKeepSelection>(SystemPrompt, userPrompt, JsonSchema, attemptCts.Token)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested && attemptCts.IsCancellationRequested)
-            {
-                timedOut = true;
-                selection = null;
-            }
+                successfulVerdicts++;
+                rawLines.Add(JsonSerializer.Serialize(
+                    new VerdictLine(verdict.Ordinal, related, null),
+                    NdjsonOptions));
 
-            if (!timedOut)
-            {
-                (rawResponse, parseError) = CaptureDiagnostics(client, selection, parseError);
-
-                if (selection?.Keep is not null)
+                if (related)
                 {
-                    kept = FilterOrdinals(selection.Keep, ordered, rejected);
+                    if (seenPaths.Add(verdict.Path))
+                    {
+                        proposedLinks.Add(verdict.Path);
+                    }
+                }
+                else
+                {
+                    rejectedOrdinals.Add(verdict.Ordinal);
                 }
             }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            parseError ??= $"{ex.GetType().Name}: {ex.Message}";
+            else
+            {
+                // Fallback по-кандидатно: сбой конкретного вызова не выкидывает кандидата —
+                // паритет с детерминированным top-5 H+G по каждому кандидату отдельно.
+                if (seenPaths.Add(verdict.Path))
+                {
+                    proposedLinks.Add(verdict.Path);
+                }
+
+                string error = verdict.Error ?? "unknown error";
+                errors.Add($"ordinal {verdict.Ordinal}: {error}");
+                rawLines.Add(JsonSerializer.Serialize(
+                    new VerdictLine(verdict.Ordinal, null, error),
+                    NdjsonOptions));
+            }
         }
 
-        if (timedOut)
-        {
-            parseError ??= $"LLM top-5 filter timed out after {_options.TimeoutSeconds}s.";
-        }
-
-        bool usedFallback = kept is null || kept.Count == 0;
-        if (usedFallback && string.IsNullOrWhiteSpace(parseError))
-        {
-            parseError = "LLM top-5 filter produced no usable ordinals; falling back to deterministic H+G top-5.";
-        }
-
-        IReadOnlyList<string> proposedLinks = usedFallback ? fallbackLinks : kept!;
+        bool usedFallback = successfulVerdicts == 0;
+        string rawResponse = string.Join("\n", rawLines);
+        string? parseError = errors.Count == 0
+            ? null
+            : $"LLM filter per-candidate errors: {errors.Count}/{ordered.Count} ({string.Join("; ", errors)})";
 
         LastRawResponse = rawResponse;
         LastParseError = parseError;
@@ -323,8 +381,93 @@ public sealed class LlmTop5Filter
             RawResponse: rawResponse,
             ParseError: parseError,
             PromptTokens: promptTokens,
-            RejectedOrdinals: rejected,
+            RejectedOrdinals: rejectedOrdinals,
             CandidateLines: candidateLines);
+    }
+
+    /// <summary>
+    /// Один бинарный вызов по одному кандидату: per-attempt CTS-таймаут строго вокруг
+    /// HTTP-вызова, свежий клиент на вызов (изоляция LastRawResponse/LastParseError),
+    /// результат пишется в слот массива по индексу — порядок вердиктов детерминирован
+    /// порядком ординалов, независимо от фактического завершения задач.
+    /// </summary>
+    private async Task JudgeCandidateAsync(
+        string inputText,
+        Top5Candidate candidate,
+        CandidateVerdict[] verdicts,
+        int index,
+        SemaphoreSlim gate,
+        CancellationToken ct)
+    {
+        string userPrompt = BuildUserPrompt(inputText, candidate);
+        int promptTokens = EstimateTokens(SystemPrompt) + EstimateTokens(userPrompt) + EstimateTokens(JsonSchema);
+
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            IChatClient? client = null;
+            LlmRelatedVerdict? verdict = null;
+            Exception? failure = null;
+            bool timedOut = false;
+
+            try
+            {
+                client = _chatRouter.Resolve("extract");
+
+                using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using var timer = CreateTimeoutTimer(attemptCts);
+
+                try
+                {
+                    verdict = await client
+                        .ExtractAsync<LlmRelatedVerdict>(SystemPrompt, userPrompt, JsonSchema, attemptCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && attemptCts.IsCancellationRequested)
+                {
+                    timedOut = true;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            string? error = null;
+            if (failure is not null)
+            {
+                error = $"{failure.GetType().Name}: {failure.Message}";
+            }
+            else if (timedOut)
+            {
+                error = $"LLM top-5 filter timed out after {_options.TimeoutSeconds}s.";
+            }
+            else if (verdict is null)
+            {
+                error = client is ILlmDiagnostics diagnostics && !string.IsNullOrWhiteSpace(diagnostics.LastParseError)
+                    ? diagnostics.LastParseError
+                    : "ExtractAsync returned null.";
+            }
+            else if (verdict.Related is null)
+            {
+                error = "LLM verdict 'related' is missing or not a boolean.";
+            }
+
+            verdicts[index] = new CandidateVerdict(
+                Ordinal: candidate.Ordinal,
+                Path: candidate.Path,
+                Related: verdict?.Related,
+                Error: error,
+                PromptTokens: promptTokens);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private ITimer? CreateTimeoutTimer(CancellationTokenSource attemptCts)
@@ -352,56 +495,6 @@ public sealed class LlmTop5Filter
         {
             // Попытка уже завершилась — поздний тик игнорируем.
         }
-    }
-
-    private static List<string> FilterOrdinals(
-        IReadOnlyList<int> ordinals,
-        IReadOnlyList<Top5Candidate> ordered,
-        List<int> rejected)
-    {
-        var byOrdinal = new Dictionary<int, Top5Candidate>(ordered.Count);
-        foreach (Top5Candidate candidate in ordered)
-        {
-            byOrdinal.TryAdd(candidate.Ordinal, candidate);
-        }
-
-        var kept = new List<string>(ordinals.Count);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        foreach (int ordinal in ordinals)
-        {
-            if (byOrdinal.TryGetValue(ordinal, out Top5Candidate? candidate))
-            {
-                if (seen.Add(candidate.Path))
-                {
-                    kept.Add(candidate.Path);
-                }
-            }
-            else
-            {
-                rejected.Add(ordinal);
-            }
-        }
-
-        return kept;
-    }
-
-    private static (string? Raw, string? Error) CaptureDiagnostics(
-        IChatClient client,
-        LlmKeepSelection? selection,
-        string? existingError)
-    {
-        if (client is ILlmDiagnostics diagnostics)
-        {
-            return (diagnostics.LastRawResponse, diagnostics.LastParseError ?? existingError);
-        }
-
-        if (selection is not null)
-        {
-            return (JsonSerializer.Serialize(selection, DiagnosticsJsonOptions), existingError);
-        }
-
-        return (null, existingError ?? "ExtractAsync returned null.");
     }
 
     private static string BuildExcerpt(string? text, int maxChars)
@@ -480,4 +573,16 @@ public sealed class LlmTop5Filter
 
     private static int EstimateTokens(string? text)
         => string.IsNullOrEmpty(text) ? 0 : (text.Length + 3) / 4;
+
+    private sealed record CandidateVerdict(
+        int Ordinal,
+        string Path,
+        bool? Related,
+        string? Error,
+        int PromptTokens);
+
+    private sealed record VerdictLine(
+        [property: JsonPropertyName("ordinal")] int Ordinal,
+        [property: JsonPropertyName("related")] bool? Related,
+        [property: JsonPropertyName("error")] string? Error);
 }
