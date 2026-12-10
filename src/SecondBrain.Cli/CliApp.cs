@@ -1010,6 +1010,7 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
     {
         string? goldOption = null;
         var live = false;
+        var chunkVariants = false;
         var compareMode = false;
         string? compareA = null;
         string? compareB = null;
@@ -1065,6 +1066,12 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
                 continue;
             }
 
+            if (!endOfOptions && arg == "--chunk-variants")
+            {
+                chunkVariants = true;
+                continue;
+            }
+
             if (!endOfOptions && arg == "--compare")
             {
                 if (i + 2 >= args.Length)
@@ -1099,6 +1106,12 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
         {
             await WriteHelpAsync(ct).ConfigureAwait(false);
             return 0;
+        }
+
+        if (chunkVariants && !live)
+        {
+            await _stderr.WriteLineAsync("Option '--chunk-variants' requires '--live' (the chunker ablation needs real embeddings).".AsMemory(), ct).ConfigureAwait(false);
+            return 1;
         }
 
         if (!TryResolveVaultPath(vaultOption, vaultProvided, out var fullVaultPath, out var pathError))
@@ -1177,7 +1190,9 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
 
             embeddingClient = new OllamaEmbeddingClient(httpClient, ollamaOptions);
             chatRouter = new OllamaChatRouter(httpClient, ollamaOptions);
-            configs = LinkEvalRunner.StandardAblationConfigs;
+            configs = chunkVariants
+                ? LinkEvalRunner.ChunkerAblationConfigs
+                : LinkEvalRunner.StandardAblationConfigs;
         }
         else
         {
@@ -1266,7 +1281,7 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
               search <query...>             Search notes (--limit <n>, --tags <csv>, --type <NoteType>, --prefix <path>)
               show <relativePath>           Print note frontmatter and body
               rebuild-index                 Rebuild SQLite index from vault notes
-              eval                          Run link evaluation (--gold <dir>, --live, --compare <a.json> <b.json>)
+              eval                          Run link evaluation (--gold <dir>, --live, --chunk-variants, --compare <a.json> <b.json>)
 
             Common Options:
               --vault <path>                Vault directory (default: SECONDBRAIN_VAULT or current directory)
