@@ -39,7 +39,7 @@ public sealed class OllamaChatRouter : IChatRouter
         return new OllamaChatClient(_httpClient, llmProfile, _baseUri);
     }
 
-    public LlmProfile Describe(string profile) //todo убрать строки в Enum
+    public LlmProfile Describe(string profile)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(profile);
 

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using SecondBrain.Infrastructure.Vault;
 
@@ -15,7 +15,8 @@ public sealed record DedupPairRecord(
     [property: JsonPropertyName("marginTop1Top2")] double MarginTop1Top2,
     [property: JsonPropertyName("titleOverlap")] double TitleOverlap,
     [property: JsonPropertyName("sameFolderCategory")] bool SameFolderCategory,
-    [property: JsonPropertyName("goldAction")] string GoldAction);
+    [property: JsonPropertyName("goldAction")] string GoldAction,
+    [property: JsonPropertyName("configName")] string ConfigName);
 
 /// <summary>Выгрузка/чтение датасета пар через AtomicWriter.</summary>
 public static class DedupPairDataset
@@ -35,7 +36,7 @@ public static class DedupPairDataset
     public static IReadOnlyList<DedupPairRecord> Deserialize(string json)
         => JsonSerializer.Deserialize<List<DedupPairRecord>>(json, Options) ?? [];
 
-    public static DedupPairRecord FromDecision(DedupCascadeInput input, DedupCascadeDecision decision)
+    public static DedupPairRecord FromDecision(DedupCascadeInput input, DedupCascadeDecision decision, string configName = "default")
     {
         var f = decision.Features;
         return new DedupPairRecord(
@@ -46,7 +47,8 @@ public static class DedupPairDataset
             MarginTop1Top2: f.MarginTop1Top2,
             TitleOverlap: f.TitleOverlap,
             SameFolderCategory: f.SameFolderCategory,
-            GoldAction: input.GoldAction ?? decision.Action);
+            GoldAction: input.GoldAction ?? decision.Action,
+            ConfigName: configName);
     }
 
     public static async Task WriteAsync(string path, IReadOnlyList<DedupPairRecord> records)
