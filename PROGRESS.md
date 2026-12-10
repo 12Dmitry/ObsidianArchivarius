@@ -1,4 +1,4 @@
-﻿# Progress
+# Progress
 
 ## Initial Setup
 - [x] Create solution with projects:
@@ -28,6 +28,15 @@
 - [x] Gate: `dotnet build SecondBrain.slnx -warnaserror` — 0 warnings; офлайн-прогон `dotnet test` — 236/236 зелёные (`Tests.Live` требует Ollama, исключены); CLI smoke `eval` офлайн работает
 - [x] Замороженный `SecondBrain.Core` не изменён; форматы заметок (frontmatter, `<!-- brain:X:begin/end -->`) без изменений
 
+## Трек TA2 — по-кандидатный LLM-фильтр top-5 (ta2-per-candidate-llm-filter)
+- [x] `LlmTop5PrecisionFilter` переведён на по-кандидатный режим: одна заметка-кандидат = один короткий бинарный вызов `ExtractAsync<LlmRelatedVerdict>` (профиль `extract`, `T=0.15`, ответ строго `{"related":true|false}`); `LlmKeepSelection` удалён
+- [x] Fallback по-кандидатно: пустой ответ / битый JSON / `Related=null` / исключение / таймаут 5 с per-attempt → кандидат СОХРАНЯЕТСЯ (паритет с H+G по каждому кандидату); полный отказ LLM = побитовый top-5 H+G (`UsedFallback=true`)
+- [x] Семантика полей: `RejectedOrdinals` = явно отклонённые кандидаты (related=false); `RawResponse` = компактный NDJSON по строкам `{"ordinal":N,"related":bool}` / `{"ordinal":N,"error":"…"}`; `ParseError` = сводка сбоев; `PromptTokens` = сумма по всем вызовам
+- [x] `MaxConcurrency` — глобальный гейт одновременных LLM-вызовов (и по кандидатам одного кейса, и между запросами `FilterBatchAsync`); per-attempt CTS-таймаут сохранён; бюджеты: системный промпт ≤ 400 симв., юзер-промпт одного вызова ≤ 500 симв. (детерминированная подгонка выжимки)
+- [x] Раннер — только трейс-поля: `LlmParsedSelection` заполняется сводкой оставшихся путей, лейбл трейса `LLM RejectedCandidates`, док-комментарий `RejectedHallucinations` (теперь = явные отклонения; порядковых галлюцинаций в новом режиме структурно нет)
+- [x] Тесты переписаны: фильтр — микс вердиктов / полный отказ / `related=null` / битый JSON / таймаут кандидата / бюджеты промптов / `MaxConcurrency` (кейс и батч) / NDJSON-формат / пустой список кандидатов / стабильность; раннер — мок `LlmRelatedVerdict`, по-кандидатные промпты (≤ 500 симв., без `[type:map]`), новые трейс-лейблы
+- [ ] `dotnet build SecondBrain.slnx -warnaserror && dotnet test` — прогон на стороне пользователя (в этой сессии недоступен), итерируем по выводу до зелёного
+
 ---
 | Этап | Что уже собрано и проверено | Ключевая гарантия |
 | :--- | :--- | :--- |
@@ -37,6 +46,7 @@
 | **P5 (Eval-контур и метрики)** | `LinkEvalRunner` (абляции L/V/H/H+G/H+G+LLM, переиспользование векторов и кэшей между конфигурациями, trace log/ndjson + отчёты json/md в `.brain/eval/`), `LinkMetricsCalculator` (Recall@10, MRR, LinkP@5, hard negatives, up-map, mentions, stability, sweep порогов дедупа), `EvalReportWriter`, `GoldDatasetLoader`, CLI `eval` / `--live` / `--compare`. | Метрики воспроизводимы офлайн (моки LLM/эмбеддера, фиксированный `TimeProvider`); gold-набор `tests/gold` (34 заметки / 38 кейсов); отчёты пишутся атомарно через `AtomicWriter`. |
 | **P6 (Дедуп, LLM-фильтр, гейт)** | `DedupCascade` (единая граница серой зоны `GrayZoneFloor=0.70`, LLM-арбитраж только для LLM-конфигураций, безопасный «new» без арбитража), `DedupPairDataset`, `LlmTop5Filter` (closed world `{"keep":[номера]}`, fallback на детерминированный top-5), `EvalRegressionGate` (H+G: Recall@10≥0.89, MRR≥0.98, UpMap≥0.99, Mention≥0.84, LinkP@5Related≥0.30, P95≤300 мс), честная метрика `LinkPrecisionAt5Related` (среднее по кейсам только по gold Related), бейзлайн 2026-11-27 в `RUNS.md`. | Арбитраж серой зоны гейтится на `cfg.Llm`; галлюцинации LLM отсекаются closed-world валидатором и считаются в `RejectedHallucinations`; регрессию ловит гейт на каждом прогоне; бейзлайны фиксируются строками и не перезаписываются. |
 | **Интеграция (feat/integrate-eval-and-dedup)** | Последовательное слияние трёх параллельных веток: `DedupCascade` с дефолтом `allowArbitration=false` и таймаутом арбитража 5 с через `TimeProvider`; пайплайн `DedupCandidateFeatures` (title/folder/noteType/snippet из корпуса); `DedupPairRecord` с `configName`; связка `UpMapTitles` — заголовки up-карт в промпте LLM-фильтра только как контекст `[type:map]`, в выбор keep не входят. | Одна ветка = зелёные `dotnet build -warnaserror` и 236/236 офлайн-тестов; арбитраж выключен по умолчанию и гейтится на `cfg.Llm`; замороженный `SecondBrain.Core` не тронут; форматы заметок (frontmatter / managed-блоки) без изменений. |
+| **TA2 (по-кандидатный LLM-фильтр)** | `LlmTop5PrecisionFilter` в бинарном по-кандидатном режиме: один кандидат = один вызов `{"related":true\|false}` (T=0.15), fallback по-кандидатно (сбой вызова → кандидат сохраняется, полный отказ = побитовый H+G top-5), NDJSON-диагностика по вызовам, глобальный гейт `MaxConcurrency` на одновременные вызовы, бюджеты промптов (системный ≤ 400, юзер ≤ 500 симв.), раннер — только трейс-поля (`LLM RejectedCandidates`, `LlmParsedSelection`-сводка). | Максимально простая задача для 7B-модели (анти-паттерн 2026-11-27 — 74% пустых ответов на широком промпте — снят); паритет с H+G по каждому кандидату; closed world сохранён (`OutOfCandidateLinks=0`); офлайн-тесты без Ollama (NSubstitute, детерминированный `TimeProvider`). |
 ---
 
 Сценарий        Статус на T4c-1 Что уже умеет движок / что откроется после T4c-2
