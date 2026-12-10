@@ -130,6 +130,23 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         new AblationConfig("H+G+LLM", Lexical: true, Vector: true, Graph: true, Llm: true, ChunkTextVariant: "title_header", CosineThreshold: 0.92, MarginDelta: 0.03)
     ];
 
+    /// <summary>
+    /// Ablation set for the chunker track (TD): hybrid search with graph boost and no LLM.
+    /// All four configurations differ only by <see cref="AblationConfig.ChunkTextVariant"/>, so one run
+    /// compares how the embed text of a chunk changes recall and hard negatives.
+    /// </summary>
+    /// <remarks>
+    /// The index and the vectors are cached per variant inside <see cref="RunAsync"/>, so a single run
+    /// builds four indexes and pays the embedding cost for the variants of the corpus once.
+    /// </remarks>
+    public static IReadOnlyList<AblationConfig> ChunkerAblationConfigs { get; } =
+    [
+        new AblationConfig($"H+G:{MarkdownChunker.VariantBodyOnly}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantBodyOnly, CosineThreshold: 0.92, MarginDelta: 0.03),
+        new AblationConfig($"H+G:{MarkdownChunker.VariantTitleOnce}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantTitleOnce, CosineThreshold: 0.92, MarginDelta: 0.03),
+        new AblationConfig($"H+G:{MarkdownChunker.VariantTitleHeader}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantTitleHeader, CosineThreshold: 0.92, MarginDelta: 0.03),
+        new AblationConfig($"H+G:{MarkdownChunker.VariantTitleHeaderTags}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantTitleHeaderTags, CosineThreshold: 0.92, MarginDelta: 0.03)
+    ];
+
     private readonly string _vaultRoot;
     private readonly IReadOnlyList<NoteDocument> _corpus;
     private readonly IEmbeddingClient? _embeddingClient;
@@ -1074,6 +1091,10 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 ORDER BY path, chunk_index;
                 """;
 
+            // Rows come ordered by path and chunk_index, so the first row of a new path is the first
+            // emitted chunk of that note. Variant 'title_once' depends on this flag.
+            string? previousPath = null;
+
             await using SqliteDataReader reader = await selectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
@@ -1088,7 +1109,10 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                     throw new InvalidOperationException($"Indexed chunk '{chunkId}' refers to missing corpus path '{path}'.");
                 }
 
-                string embedText = BuildChunkEmbedText(doc, breadcrumb, body, variantCtx.Variant);
+                bool isFirstChunkOfNote = !string.Equals(path, previousPath, StringComparison.Ordinal);
+                previousPath = path;
+
+                string embedText = BuildChunkEmbedText(doc, breadcrumb, body, variantCtx.Variant, isFirstChunkOfNote);
                 chunkEntries.Add(new StoredChunkRow(chunkId, path, embedText));
                 embedTexts.Add(embedText);
             }
@@ -1864,8 +1888,15 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         NoteDocument doc,
         string headerBreadcrumb,
         string body,
-        string variant)
-        => MarkdownChunker.BuildEmbedText(doc.Metadata.Title, headerBreadcrumb, body, doc.Metadata.Tags, variant);
+        string variant,
+        bool isFirstChunkOfNote)
+        => MarkdownChunker.BuildEmbedText(
+            doc.Metadata.Title,
+            headerBreadcrumb,
+            body,
+            doc.Metadata.Tags,
+            variant,
+            isFirstChunkOfNote);
 
     private static string NormalizeVariant(string? variant)
         => string.IsNullOrWhiteSpace(variant) ? "title_header" : variant.Trim();
