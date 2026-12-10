@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -35,7 +35,7 @@ public sealed record EvalLlmSelection(
 /// <param name="LinkPrecisionAt5Related">Честная метрика precision@5 только по gold Related (без up-карт): среднее по кейсам от <see cref="EvalReportWriter.ComputeLinkPrecisionAt5Related(IReadOnlyList{string}, LinkGold)"/>; знаменатель — кейсы с gold Related или непустым top-5, зеркально legacy-знаменателю LinkMetricsCalculator.</param>
 /// <param name="PromptTokens">Суммарная оценка токенов промптов конфигурации (0 без LLM).</param>
 /// <param name="PromptHash">SHA-256 промпт-пака (системный промпт + JSON-схема LLM-фильтра top-5); пустая строка без LLM.</param>
-/// <param name="RejectedHallucinations">Сколько порядковых номеров LLM вышло за пределы шортлиста 1..N (галлюцинации, отсечённые closed-world валидатором).</param>
+/// <param name="RejectedHallucinations">TA2 (по-кандидатный режим): сколько кандидатов LLM явно отклонил (related=false). Порядковые галлюцинации в новом режиме структурно невозможны — ответ-тип несёт только булево поле related.</param>
 public sealed record LinkEvalConfigReport(
     AblationConfig Config,
     LinkMetrics Metrics,
@@ -363,8 +363,8 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             corpusByPath,
                             cfg.Graph);
 
-                        // Заголовки up-карт идут в промпт только как контекст ([type:map]),
-                        // в выбор keep они не входят и не меняются моделью.
+                        // TA2: заголовки up-карт передаются фильтру для совместимости контракта;
+                        // в короткий по-кандидатный промпт они не входят, up-карты остаются детерминированными.
                         List<string> upMapTitles = SelectUpMapTitles(proposedUpMaps, corpusByPath);
 
                         IReadOnlyList<string> deterministicTop5 = SelectProposedLinksDeterministic(
@@ -387,6 +387,13 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             .ToList();
                         totalPromptTokens += primary.PromptTokens;
                         totalRejectedHallucinations += primary.RejectedOrdinals.Count;
+
+                        // TA2: сводка решения LLM для трейса — пути, оставшиеся после по-кандидатной фильтрации.
+                        llmParsedSelection = new EvalLlmSelection(
+                            Related: primary.ProposedLinks.ToArray(),
+                            Up: null,
+                            DuplicateOf: null,
+                            Action: null);
 
                         if (i < stabilitySampleLimit)
                         {
@@ -924,7 +931,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
                 if (entry.LlmRejectedTokens.Count > 0)
                 {
-                    sb.AppendLine($"  LLM RejectedOutOfCandidateTokens: [{string.Join(", ", entry.LlmRejectedTokens)}]");
+                    sb.AppendLine($"  LLM RejectedCandidates: [{string.Join(", ", entry.LlmRejectedTokens)}]");
                 }
 
                 if (entry.LlmSecondRunLinks is not null)
@@ -1387,8 +1394,8 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
     }
 
     /// <summary>
-    /// Заголовки up-карт для контекста промпта LLM-фильтра top-5: в выбор keep они не входят
-    /// и подсвечиваются маркером <c>[type:map]</c> (см. <see cref="LlmTop5Filter.BuildUserPrompt"/>).
+    /// Заголовки up-карт LLM-фильтра top-5 (TA2): передаются фильтру для совместимости контракта,
+    /// в короткий по-кандидатный промпт не входят; up-карты остаются детерминированными.
     /// </summary>
     private static List<string> SelectUpMapTitles(
         IReadOnlyList<string> upMaps,
