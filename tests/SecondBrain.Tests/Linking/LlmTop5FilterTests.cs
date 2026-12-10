@@ -1,4 +1,4 @@
-﻿using FluentAssertions;
+using FluentAssertions;
 using NSubstitute;
 using SecondBrain.Core.Ports;
 using SecondBrain.Infrastructure.Linking;
@@ -236,7 +236,7 @@ public sealed class LlmTop5FilterTests
     public async Task FilterAsync_TwoRunsOnDeterministicResponse_StabilityJaccardIsOne()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IChatClient client = CreateClient(new LlmKeepSelection([1, 2, 4]), "{\"keep\":[1,2,4]}"));
+        IChatClient client = CreateClient(new LlmKeepSelection([1, 2, 4]), "{\"keep\":[1,2,4]}");
         var filter = CreateFilter(client);
 
         LlmTop5FilterResult first = await filter.FilterAsync(InputText, candidates);
@@ -272,7 +272,7 @@ public sealed class LlmTop5FilterTests
 
                 return new LlmKeepSelection([1]);
             });
-        
+
         var filter = new LlmTop5Filter(
             CreateRouter(client),
             options: new LlmTop5FilterOptions(MaxConcurrency: 2, TimeoutSeconds: 30));
