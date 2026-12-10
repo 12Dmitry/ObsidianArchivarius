@@ -26,7 +26,7 @@ public sealed class LinkEvalRunnerTests(ITestOutputHelper output)
 {
 private static readonly DateTimeOffset BaseNow = new(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
 private readonly ITestOutputHelper _output = output;
-private static readonly Regex ShortlistLineRegex = new("^\d+\. .+ — .+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     [Fact]
     public async Task RunAsync_RunsFiveAblationConfigs_ReusesVectors_RejectsOutOfCandidateLinks_AndWritesReports()
