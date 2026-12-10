@@ -1,4 +1,5 @@
-﻿using FluentAssertions;
+using System.Text.Json;
+using FluentAssertions;
 using NSubstitute;
 using SecondBrain.Core.Ports;
 using SecondBrain.Infrastructure.Linking;
@@ -13,132 +14,152 @@ public sealed class LlmTop5FilterTests
     private const string InputText = "Заметка про SQLite WAL и параллельную запись в индекс.";
 
     [Fact]
-    public async Task FilterAsync_ValidJson_KeepsExactlySelectedCandidates()
+    public async Task FilterAsync_MixedVerdicts_KeepsTrueCandidates_RejectsExplicitFalse_SavesFailedCandidate()
     {
+        // Микс: 1,3 → related=true; 2,4 → related=false; 5 → исключение.
+        // ⇒ ProposedLinks={1,3,5}, RejectedOrdinals={2,4}, UsedFallback=false.
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IChatClient client = CreateClient(new LlmKeepSelection([1, 3]), "{\"keep\":[1,3]}");
+        var capturedPrompts = new List<string>();
+
+        var client = Substitute.For<IChatClient, ILlmDiagnostics>();
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                string userPrompt = ci.ArgAt<string>(1) ?? string.Empty;
+                if (userPrompt.Contains("Note 5", StringComparison.Ordinal))
+                {
+                    throw new HttpRequestException("ollama down");
+                }
+
+                bool related = !(userPrompt.Contains("Note 2", StringComparison.Ordinal) ||
+                                userPrompt.Contains("Note 4", StringComparison.Ordinal));
+                capturedPrompts.Add(userPrompt);
+                return Task.FromResult<LlmRelatedVerdict?>(new LlmRelatedVerdict(related));
+            });
+
         var filter = CreateFilter(client);
 
         LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
 
         result.UsedFallback.Should().BeFalse();
-        result.ProposedLinks.Should().Equal(candidates[0].Path, candidates[2].Path);
-        result.RejectedOrdinals.Should().BeEmpty();
+        result.ProposedLinks.Should().Equal(candidates[0].Path, candidates[2].Path, candidates[4].Path);
+        result.RejectedOrdinals.Should().Equal(2, 4);
+
+        // RawResponse — компактный NDJSON по-кандидатно: успех {"ordinal":N,"related":bool},
+        // сбой {"ordinal":N,"error":"..."}; порядок строк — по ординалам.
+        result.RawResponse.Should().NotBeNullOrWhiteSpace();
+        string[] lines = result.RawResponse!.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        lines.Should().HaveCount(5);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            using JsonDocument doc = JsonDocument.Parse(lines[i]);
+            doc.RootElement.GetProperty("ordinal").GetInt32().Should().Be(i + 1);
+        }
+
+        lines[0].Should().Contain("\"related\":true");
+        lines[1].Should().Contain("\"related\":false");
+        lines[4].Should().Contain("\"error\":");
+        lines[4].Should().Contain("HttpRequestException");
+
+        // ParseError — сводка сбоев по ординалам.
+        result.ParseError.Should().Contain("1/5");
+        result.ParseError.Should().Contain("ordinal 5");
+
+        // PromptTokens — сумма по всем пяти вызовам (промпты одинаковой длины).
+        capturedPrompts.Should().HaveCount(4);
+        result.PromptTokens.Should().Be(5 * EstimatePerCallTokens(filter, capturedPrompts[0]));
     }
 
     [Fact]
-    public async Task FilterAsync_OutOfRangeOrdinals_AreRejected_KeptOneSurvives()
+    public async Task FilterAsync_AllCallsFail_AllCandidatesSavedBitwiseIdenticalAcrossRuns()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IChatClient client = CreateClient(new LlmKeepSelection([1, 99, 0]), "{\"keep\":[1,99,0]}");
-        var filter = CreateFilter(client);
+        IReadOnlyList<string> deterministic = candidates.Select(static c => c.Path).ToList();
 
-        LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
+        IChatClient faulting = CreateFaultingClient(new TimeoutException("boom"));
+        var filter = CreateFilter(faulting);
 
-        result.UsedFallback.Should().BeFalse();
-        result.ProposedLinks.Should().Equal(candidates[0].Path);
-        result.RejectedOrdinals.Should().BeEquivalentTo(new[] { 99, 0 });
-        result.ProposedLinks.Should().OnlyContain(p => candidates.Any(c => c.Path == p));
+        LlmTop5FilterResult first = await filter.FilterAsync(InputText, candidates);
+        LlmTop5FilterResult second = await filter.FilterAsync(InputText, candidates);
+
+        first.UsedFallback.Should().BeTrue();
+        second.UsedFallback.Should().BeTrue();
+        first.ProposedLinks.Should().Equal(deterministic);
+        second.ProposedLinks.Should().Equal(deterministic);
+        first.ProposedLinks.Should().Equal(second.ProposedLinks);
+        // Побитовый паритет с H+G: фильтр не создаёт целей вне кандидатов,
+        // up-map/mentions остаются детерминированными.
+        first.ProposedLinks.Should().OnlyContain(p => deterministic.Contains(p));
+        first.RejectedOrdinals.Should().BeEmpty();
+        first.ParseError.Should().Contain("TimeoutException");
+        first.ParseError.Should().Contain("5/5");
+        first.RawResponse!.Split('\n', StringSplitOptions.RemoveEmptyEntries).Should().HaveCount(5);
     }
 
     [Fact]
-    public async Task FilterAsync_AllOrdinalsOutOfRange_FallsBackToDeterministicTop5()
-    {
-        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IChatClient client = CreateClient(new LlmKeepSelection([99, -1]), "{\"keep\":[99,-1]}");
-        var filter = CreateFilter(client);
-
-        LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
-
-        result.UsedFallback.Should().BeTrue();
-        result.ProposedLinks.Should().Equal(candidates.Select(c => c.Path));
-        result.ParseError.Should().NotBeNullOrWhiteSpace();
-    }
-
-    [Fact]
-    public async Task FilterAsync_NullResponse_FallsBackAndFillsDiagnostics()
+    public async Task FilterAsync_RelatedIsNullInVerdict_CandidateSavedWithErrorLine()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
         var client = Substitute.For<IChatClient, ILlmDiagnostics>();
-        client.ExtractAsync<LlmKeepSelection>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<LlmKeepSelection?>(null));
-        // Приводим к ILlmDiagnostics для настройки свойств
-        var diagnostics = (ILlmDiagnostics)client;
-        diagnostics.LastRawResponse.Returns("   ");
-        diagnostics.LastParseError.Returns("Empty assistant content.");
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<LlmRelatedVerdict?>(new LlmRelatedVerdict(null)));
 
         var filter = CreateFilter(client);
+
         LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
 
         result.UsedFallback.Should().BeTrue();
-        result.ProposedLinks.Should().Equal(candidates.Select(c => c.Path));
-        result.ParseError.Should().Contain("Empty");
-        filter.LastRawResponse.Should().Be("   ");
-        filter.LastParseError.Should().Contain("Empty");
+        result.ProposedLinks.Should().Equal(candidates.Select(static c => c.Path));
+        result.RejectedOrdinals.Should().BeEmpty();
+        result.ParseError.Should().Contain("related");
+        result.RawResponse.Should().Contain("\"error\":");
+        result.RawResponse.Should().NotContain("\"related\":true").And.NotContain("\"related\":false");
     }
 
     [Fact]
-    public async Task FilterAsync_BrokenJson_FallsBackToDeterministicTop5()
+    public async Task FilterAsync_BrokenJsonFromClient_CandidateSavedWithParseErrorDiagnostics()
     {
-        // Arrange: 7 кандидатов — фильтр не режет список до 5 сам, лимит формирует раннер (BuildTop5Candidates);
-        // fallback возвращает всех переданных кандидатов
-        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(7);
-        const string brokenJson = "{\"keep\": [1,";
+        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
+        const string brokenJson = "{\"related\": tru";
         const string parseError = "Expected end of string, but instead reached end of data.";
 
         var client = Substitute.For<IChatClient, ILlmDiagnostics>();
-        client.ExtractAsync<LlmKeepSelection>(
-                Arg.Any<string>(),
-                Arg.Any<string>(),
-                Arg.Any<string>(),
-                Arg.Any<CancellationToken>())
-            .Returns((LlmKeepSelection?)null); // NSubstitute сам обернёт null в Task
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<LlmRelatedVerdict?>(null));
 
         // Приводим к ILlmDiagnostics для настройки свойств
         var diagnostics = (ILlmDiagnostics)client;
         diagnostics.LastRawResponse.Returns(brokenJson);
         diagnostics.LastParseError.Returns(parseError);
-        var filter = CreateFilter(client);
 
-        // Act
-        LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
-
-        // Assert
-        result.UsedFallback.Should().BeTrue();
-        // Fallback возвращает всех переданных кандидатов без изменений: фильтр не ограничивает
-        // список до 5 — шортлист top-5 формирует раннер (BuildTop5Candidates).
-        result.ProposedLinks.Should().Equal(candidates.Select(c => c.Path));
-        filter.LastRawResponse.Should().Be(brokenJson);
-        filter.LastParseError.Should().Be(parseError);
-    }
-
-    [Fact]
-    public async Task FilterAsync_ExceptionFromLlm_FallsBackToDeterministicTop5()
-    {
-        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IChatClient client = CreateFaultingClient(new HttpRequestException("ollama down"));
         var filter = CreateFilter(client);
 
         LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
 
         result.UsedFallback.Should().BeTrue();
-        result.ProposedLinks.Should().Equal(candidates.Select(c => c.Path));
-        result.ParseError.Should().Contain("ollama down");
+        result.ProposedLinks.Should().Equal(candidates.Select(static c => c.Path));
+        result.ParseError.Should().Contain(parseError);
+        result.RawResponse.Should().Contain("Expected end of string");
     }
 
     [Fact]
-    public async Task FilterAsync_ExceedsFiveSecondTimeout_FallsBackToDeterministicTop5()
+    public async Task FilterAsync_SingleCandidateTimeout_CandidateSavedByPerCandidateFallback()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
         var fakeTime = new ManualTimeProvider();
 
         var client = Substitute.For<IChatClient, ILlmDiagnostics>();
-        client.ExtractAsync<LlmKeepSelection>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(ci =>
             {
-                fakeTime.Advance(TimeSpan.FromSeconds(6));
-                ci.Arg<CancellationToken>().ThrowIfCancellationRequested();
-                return Task.FromResult<LlmKeepSelection?>(new LlmKeepSelection([1, 2]));
+                string userPrompt = ci.ArgAt<string>(1) ?? string.Empty;
+                if (userPrompt.Contains("Note 5", StringComparison.Ordinal))
+                {
+                    fakeTime.Advance(TimeSpan.FromSeconds(6));
+                    ci.Arg<CancellationToken>().ThrowIfCancellationRequested();
+                }
+
+                return Task.FromResult<LlmRelatedVerdict?>(new LlmRelatedVerdict(true));
             });
 
         var filter = new LlmTop5Filter(
@@ -148,105 +169,150 @@ public sealed class LlmTop5FilterTests
 
         LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
 
-        result.UsedFallback.Should().BeTrue();
-        result.ProposedLinks.Should().Equal(candidates.Select(c => c.Path));
+        // Таймаут пятого вызова не выкидывает кандидата: 1–4 → true, 5 → сохранён fallback-ом.
+        result.UsedFallback.Should().BeFalse();
+        result.ProposedLinks.Should().Equal(candidates.Select(static c => c.Path));
+        result.RejectedOrdinals.Should().BeEmpty();
         result.ParseError.Should().Contain("timed out");
+        result.ParseError.Should().Contain("ordinal 5");
+        result.RawResponse.Should().Contain("\"error\":");
+        result.RawResponse.Should().Contain("\"related\":true");
     }
 
     [Fact]
-    public async Task FilterAsync_HundredPercentLlmFailures_MatchesDeterministicTop5Bitwise()
+    public async Task FilterAsync_AllCandidatesExplicitlyRejected_ProposesNothingWithoutFallback()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IReadOnlyList<string> deterministic = candidates.Select(c => c.Path).ToList();
+        IChatClient client = CreateVerdictClient(false);
+        var filter = CreateFilter(client);
 
-        IChatClient faulting = CreateFaultingClient(new TimeoutException("boom"));
-        var filter = CreateFilter(faulting);
+        LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
 
-        LlmTop5FilterResult first = await filter.FilterAsync(InputText, candidates);
-        LlmTop5FilterResult second = await filter.FilterAsync(InputText, candidates);
-
-        first.ProposedLinks.Should().Equal(deterministic);
-        second.ProposedLinks.Should().Equal(deterministic);
-        first.ProposedLinks.Should().Equal(second.ProposedLinks);
-        // Фильтр не умеет создавать цели вне кандидатов, поэтому up-map/mentions остаются детерминированными.
-        first.ProposedLinks.Should().OnlyContain(p => deterministic.Contains(p));
+        // Явные false по всем кандидатам — это успешные ответы, а не fallback.
+        result.UsedFallback.Should().BeFalse();
+        result.ProposedLinks.Should().BeEmpty();
+        result.RejectedOrdinals.Should().Equal(1, 2, 3, 4, 5);
+        result.ParseError.Should().BeNull();
+        result.RawResponse.Should().NotContain("\"error\":");
     }
 
     [Fact]
-    public void BuildUserPrompt_StaysWithinHardCharBudget_NoYamlNoTags()
+    public async Task FilterAsync_NoCandidates_MakesNoLlmCalls()
     {
-        var filter = CreateFilter(CreateClient(new LlmKeepSelection([1]), "{\"keep\":[1]}"));
-        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5, textLength: 800);
-        string longInput = new('я', 1000);
+        int calls = 0;
+        var client = Substitute.For<IChatClient, ILlmDiagnostics>();
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                calls++;
+                return Task.FromResult<LlmRelatedVerdict?>(new LlmRelatedVerdict(true));
+            });
 
-        string userPrompt = filter.BuildUserPrompt(longInput, candidates);
-        IReadOnlyList<string> lines = filter.BuildCandidateLines(candidates);
+        var filter = CreateFilter(client);
+
+        LlmTop5FilterResult result = await filter.FilterAsync(InputText, Array.Empty<Top5Candidate>());
+
+        calls.Should().Be(0);
+        result.ProposedLinks.Should().BeEmpty();
+        result.UsedFallback.Should().BeFalse();
+        result.RawResponse.Should().BeNull();
+        result.ParseError.Should().BeNull();
+        result.PromptTokens.Should().Be(0);
+        result.CandidateLines.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void BuildUserPrompt_SingleCallStaysWithinHardCharBudget_NoYamlNoTags()
+    {
+        var filter = CreateFilter(CreateVerdictClient(true));
+        string longInput = new('я', 1000);
+        var candidate = new Top5Candidate(
+            Ordinal: 1,
+            Path: "notes/candidate-1.md",
+            Title: new string('к', 300),
+            Text: "---\ntags: [sqlite, wal]\n---\nТранзакции WAL и конкурентный доступ к локальному индексу SQLite." + new string('а', 800));
+
+        string userPrompt = filter.BuildUserPrompt(longInput, candidate);
 
         filter.SystemPrompt.Length.Should().BeLessThanOrEqualTo(400);
-        userPrompt.Length.Should().BeLessThanOrEqualTo(1400);
-        (filter.SystemPrompt.Length + userPrompt.Length).Should().BeLessThanOrEqualTo(1700);
+        userPrompt.Length.Should().BeLessThanOrEqualTo(500);
+
+        userPrompt.Should().Contain("Входная заметка:");
+        userPrompt.Should().Contain("Заметка-кандидат «");
+        userPrompt.Should().Contain("Связана ли она по теме с входной заметкой? Ответ строго JSON.");
 
         userPrompt.Should().NotContain("---");
         userPrompt.Should().NotContain("tags:");
+        userPrompt.Should().NotContain(new string('я', 201));
+        userPrompt.Should().NotContain(new string('к', 61));
+        userPrompt.Should().Contain("Транзакции WAL");
+    }
+
+    [Fact]
+    public void BuildCandidateLines_TraceLinesStayCompact()
+    {
+        var filter = CreateFilter(CreateVerdictClient(true));
+        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5, textLength: 800);
+
+        IReadOnlyList<string> lines = filter.BuildCandidateLines(candidates);
 
         lines.Should().HaveCount(5);
         lines.Should().OnlyContain(line => line.Length <= 280);
         lines.Should().OnlyContain(line => line.Length >= 150);
-
-        userPrompt.Should().NotContain(new string('я', 300));
+        lines[0].Should().StartWith("1. ");
     }
 
     [Fact]
-    public void BuildUserPrompt_WithUpMapTitles_RendersMapContextWithoutTouchingShortlist()
+    public void EmbeddedPromptAndSchema_MatchPerCandidateBinaryContract()
     {
-        var filter = CreateFilter(CreateClient(new LlmKeepSelection([1]), "{\"keep\":[1]}"));
-        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
+        LlmTop5Filter.DefaultSystemPrompt.Should().Contain("Контрастные двойники");
+        LlmTop5Filter.DefaultSystemPrompt.Should().Contain("{\"related\":true} или {\"related\":false}");
+        LlmTop5Filter.DefaultSystemPrompt.Should().NotContain("keep");
 
-        string withContext = filter.BuildUserPrompt(InputText, candidates, ["Реляционные базы", "Заметки о SQLite"]);
-        string withoutContext = filter.BuildUserPrompt(InputText, candidates);
+        LlmTop5Filter.JsonSchema.Should().Contain("\"related\": { \"type\": \"boolean\" }");
+        LlmTop5Filter.JsonSchema.Should().Contain("\"required\": [\"related\"]");
+        LlmTop5Filter.JsonSchema.Should().Contain("\"additionalProperties\": false");
 
-        withContext.Should().Contain("Контекст иерархии");
-        withContext.Should().Contain("- [type:map] Реляционные базы");
-        withContext.Should().Contain("- [type:map] Заметки о SQLite");
-
-        // Строки шортлиста кандидатов не зависят от контекста up-карт.
-        IReadOnlyList<string> shortlist = filter.BuildCandidateLines(candidates);
-        withContext.Should().Contain(shortlist[0]);
-        withContext.Should().Contain(shortlist[^1]);
-
-        // Без up-карт секции контекста в промпте нет вовсе.
-        withoutContext.Should().NotContain("[type:map]");
-        withoutContext.Should().NotContain("Контекст иерархии");
+        LlmTop5Filter.PromptRelativePath.Should().Be("90_Meta/Prompts/linking/filter_top5.md");
     }
 
     [Fact]
-    public void BuildUserPrompt_UpMapTitle_IsTruncatedTo80Chars()
+    public void LoadSystemPrompt_WithoutVaultFile_ReturnsEmbeddedPrompt()
     {
-        var filter = CreateFilter(CreateClient(new LlmKeepSelection([1]), "{\"keep\":[1]}"));
-        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        string longTitle = new('к', 300);
+        string missingRoot = Path.Combine(Path.GetTempPath(), $"sb-missing-{Guid.NewGuid():N}");
 
-        string userPrompt = filter.BuildUserPrompt(InputText, candidates, [longTitle]);
+        string prompt = LlmTop5Filter.LoadSystemPrompt(missingRoot);
 
-        userPrompt.Should().Contain("- [type:map] " + new string('к', 80));
-        userPrompt.Should().NotContain(new string('к', 81));
+        prompt.Should().Be(LlmTop5Filter.DefaultSystemPrompt);
     }
 
     [Fact]
-    public async Task FilterAsync_TwoRunsOnDeterministicResponse_StabilityJaccardIsOne()
+    public async Task FilterAsync_TwoRunsOnDeterministicVerdicts_StabilityJaccardIsOne()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
-        IChatClient client = CreateClient(new LlmKeepSelection([1, 2, 4]), "{\"keep\":[1,2,4]}");
+        var client = Substitute.For<IChatClient, ILlmDiagnostics>();
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                string userPrompt = ci.ArgAt<string>(1) ?? string.Empty;
+                bool related = userPrompt.Contains("Note 1", StringComparison.Ordinal) ||
+                               userPrompt.Contains("Note 2", StringComparison.Ordinal) ||
+                               userPrompt.Contains("Note 4", StringComparison.Ordinal);
+                return Task.FromResult<LlmRelatedVerdict?>(new LlmRelatedVerdict(related));
+            });
+
         var filter = CreateFilter(client);
 
         LlmTop5FilterResult first = await filter.FilterAsync(InputText, candidates);
         LlmTop5FilterResult second = await filter.FilterAsync(InputText, candidates);
 
+        first.ProposedLinks.Should().Equal(candidates[0].Path, candidates[1].Path, candidates[3].Path);
+        first.RejectedOrdinals.Should().Equal(3, 5);
         Jaccard(first.ProposedLinks, second.ProposedLinks).Should().Be(1.0);
     }
 
     [Fact]
-    public async Task FilterBatchAsync_HonoursMaxConcurrency()
+    public async Task FilterAsync_PerCandidateCalls_RespectMaxConcurrency()
     {
         IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
         int concurrent = 0;
@@ -254,7 +320,7 @@ public sealed class LlmTop5FilterTests
         var sync = new object();
 
         var client = Substitute.For<IChatClient, ILlmDiagnostics>();
-        client.ExtractAsync<LlmKeepSelection>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())!
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())!
             .Returns(async ci =>
             {
                 lock (sync)
@@ -270,9 +336,49 @@ public sealed class LlmTop5FilterTests
                     concurrent--;
                 }
 
-                return new LlmKeepSelection([1]);
+                return new LlmRelatedVerdict(true);
             });
-        
+
+        var filter = new LlmTop5Filter(
+            CreateRouter(client),
+            options: new LlmTop5FilterOptions(MaxConcurrency: 2, TimeoutSeconds: 30));
+
+        LlmTop5FilterResult result = await filter.FilterAsync(InputText, candidates);
+
+        result.ProposedLinks.Should().HaveCount(5);
+        result.UsedFallback.Should().BeFalse();
+        maxConcurrent.Should().BeGreaterThan(1);
+        maxConcurrent.Should().BeLessThanOrEqualTo(2);
+    }
+
+    [Fact]
+    public async Task FilterBatchAsync_HonoursMaxConcurrencyAcrossAllCandidateCalls()
+    {
+        IReadOnlyList<Top5Candidate> candidates = BuildCandidates(5);
+        int concurrent = 0;
+        int maxConcurrent = 0;
+        var sync = new object();
+
+        var client = Substitute.For<IChatClient, ILlmDiagnostics>();
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())!
+            .Returns(async ci =>
+            {
+                lock (sync)
+                {
+                    concurrent++;
+                    maxConcurrent = Math.Max(maxConcurrent, concurrent);
+                }
+
+                await Task.Delay(60);
+
+                lock (sync)
+                {
+                    concurrent--;
+                }
+
+                return new LlmRelatedVerdict(true);
+            });
+
         var filter = new LlmTop5Filter(
             CreateRouter(client),
             options: new LlmTop5FilterOptions(MaxConcurrency: 2, TimeoutSeconds: 30));
@@ -285,7 +391,8 @@ public sealed class LlmTop5FilterTests
         IReadOnlyList<LlmTop5FilterResult> results = await filter.FilterBatchAsync(requests);
 
         results.Should().HaveCount(6);
-        results.Should().OnlyContain(r => r.ProposedLinks.Count == 1);
+        results.Should().OnlyContain(r => r.ProposedLinks.Count == 5);
+        results.Should().OnlyContain(r => !r.UsedFallback);
         maxConcurrent.Should().BeGreaterThan(1);
         maxConcurrent.Should().BeLessThanOrEqualTo(2);
     }
@@ -298,6 +405,11 @@ public sealed class LlmTop5FilterTests
         int union = setA.Count + setB.Count - intersection;
         return union == 0 ? 1.0 : (double)intersection / union;
     }
+
+    private static int EstimatePerCallTokens(LlmTop5Filter filter, string userPrompt)
+        => (filter.SystemPrompt.Length + 3) / 4
+            + (userPrompt.Length + 3) / 4
+            + (LlmTop5Filter.JsonSchema.Length + 3) / 4;
 
     private static IReadOnlyList<Top5Candidate> BuildCandidates(int count, int textLength = 400)
     {
@@ -324,24 +436,19 @@ public sealed class LlmTop5FilterTests
         return router;
     }
 
-    private IChatClient CreateClient(LlmKeepSelection selection, string rawResponse)
+    private static IChatClient CreateVerdictClient(bool related)
     {
         var client = Substitute.For<IChatClient, ILlmDiagnostics>();
-
-        client.ExtractAsync<LlmKeepSelection>(
-                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())!
-            .Returns(Task.FromResult<LlmKeepSelection>(selection));
-
-        // Приводим к ILlmDiagnostics для настройки свойств
-        ((ILlmDiagnostics)client).LastRawResponse.Returns(rawResponse);
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<LlmRelatedVerdict?>(new LlmRelatedVerdict(related)));
         return client;
     }
 
     private static IChatClient CreateFaultingClient(Exception exception)
     {
         var client = Substitute.For<IChatClient, ILlmDiagnostics>();
-        client.ExtractAsync<LlmKeepSelection>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromException<LlmKeepSelection?>(exception));
+        client.ExtractAsync<LlmRelatedVerdict>(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException<LlmRelatedVerdict?>(exception));
         return client;
     }
 
