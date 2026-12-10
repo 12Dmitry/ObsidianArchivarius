@@ -718,7 +718,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"- Cases: {report.CaseCount}, Corpus: {report.CorpusCount}"));
         sb.AppendLine($"- LastReportJsonPath: {report.LastReportJsonPath}");
         sb.AppendLine($"- LastReportMarkdownPath: {report.LastReportMarkdownPath}");
-
         if (!string.IsNullOrWhiteSpace(report.LastTraceLogPath))
         {
             sb.AppendLine($"- LastTraceLogPath: {report.LastTraceLogPath}");
