@@ -127,7 +127,17 @@ public sealed class DedupCascade
     /// <summary>Ошибка вызова/парсинга последнего арбитража (null при успехе).</summary>
     public string? LastParseError { get; private set; }
 
-    public async Task<DedupCascadeDecision> DecideAsync(DedupCascadeInput input, CancellationToken ct = default)
+    /// <summary>
+    /// Решение каскада для новой заметки.
+    /// </summary>
+    /// <param name="allowLlmArbitration">
+    /// Разрешить LLM-арбитраж серой зоны. В конфигах абляции без LLM (V/H/H+G) передаётся false:
+    /// серая зона детерминированно считается «новой», и метрики конфига не зависят от модели.
+    /// </param>
+    public async Task<DedupCascadeDecision> DecideAsync(
+        DedupCascadeInput input,
+        CancellationToken ct = default,
+        bool allowLlmArbitration = true)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -166,7 +176,13 @@ public sealed class DedupCascade
                 DedupCascadeZone.AutoNew, "new", null, features, false, null, null);
         }
 
-        // 3) Серая зона — LLM-арбитраж.
+        // 3) Серая зона — LLM-арбитраж (для конфигов без LLM — детерминированный «new»).
+        if (!allowLlmArbitration)
+        {
+            return new DedupCascadeDecision(
+                DedupCascadeZone.GrayZone, "new", null, features, Arbitrated: false, null, null);
+        }
+
         return await ArbitrateAsync(input, top1, features, ct).ConfigureAwait(false);
     }
 
