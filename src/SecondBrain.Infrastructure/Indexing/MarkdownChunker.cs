@@ -18,6 +18,7 @@ public sealed record NoteChunk(
 public static partial class MarkdownChunker
 {
     public const string VariantBodyOnly = "body_only";
+    public const string VariantTitleOnce = "title_once";
     public const string VariantTitleHeader = "title_header";
     public const string VariantTitleHeaderTags = "title_header_tags";
 
@@ -60,12 +61,35 @@ public static partial class MarkdownChunker
         throw new NotSupportedException($"Unsupported chunking strategy '{effectivePolicy.Strategy}'.");
     }
 
+    /// <summary>
+    /// Builds the text that is sent to the embedding model for one chunk.
+    /// </summary>
+    /// <remarks>
+    /// Invariant for all variants: the YAML front matter and the note tags never enter the embed text.
+    /// The only exception is <see cref="VariantTitleHeaderTags"/>, which adds an explicit
+    /// <c>Tags:</c> line on purpose, because that variant is the ablation baseline that measures
+    /// the effect of tags on the vector.
+    /// <para>
+    /// <see cref="VariantTitleOnce"/> decision: the note title is prepended only to the first chunk of
+    /// the note. "First" means the first chunk that <see cref="Chunk"/> emits for that note path
+    /// (the chunk with ordinal 0 in emitted order, that is <c>chunk_index = 0</c> in the index).
+    /// Every other chunk of the note starts with the section breadcrumb only. The breadcrumb is kept
+    /// on all chunks, so a later section still carries its local heading context.
+    /// </para>
+    /// </remarks>
+    /// <param name="title">Note title. Comes from front matter and is the only front-matter field that may enter the embed text.</param>
+    /// <param name="headerBreadcrumb">Breadcrumb of the parent headers, for example <c>H1 &gt; H2</c>.</param>
+    /// <param name="body">Chunk body without the header line.</param>
+    /// <param name="tags">Note tags. Used only by <see cref="VariantTitleHeaderTags"/>.</param>
+    /// <param name="variant">Embed text variant: <see cref="VariantBodyOnly"/>, <see cref="VariantTitleOnce"/>, <see cref="VariantTitleHeader"/> or <see cref="VariantTitleHeaderTags"/>.</param>
+    /// <param name="isFirstChunkOfNote">True when this chunk is the first emitted chunk of its note. Used only by <see cref="VariantTitleOnce"/>.</param>
     public static string BuildEmbedText(
         string title,
         string headerBreadcrumb,
         string body,
         IReadOnlyList<string>? tags = null,
-        string variant = VariantTitleHeader)
+        string variant = VariantTitleHeader,
+        bool isFirstChunkOfNote = true)
     {
         ArgumentNullException.ThrowIfNull(title);
         ArgumentNullException.ThrowIfNull(headerBreadcrumb);
@@ -74,12 +98,45 @@ public static partial class MarkdownChunker
         return variant switch
         {
             VariantBodyOnly => body,
-            VariantTitleHeader => string.IsNullOrWhiteSpace(headerBreadcrumb)
-                ? $"{title}\n{body}"
-                : $"{title}\n{headerBreadcrumb}\n{body}",
+            VariantTitleOnce => BuildTitleOnceEmbedText(title, headerBreadcrumb, body, isFirstChunkOfNote),
+            VariantTitleHeader => BuildTitleHeaderEmbedText(title, headerBreadcrumb, body),
             VariantTitleHeaderTags => BuildTitleHeaderTagsEmbedText(title, headerBreadcrumb, body, tags),
             _ => throw new ArgumentException($"Unsupported embed text variant '{variant}'.", nameof(variant))
         };
+    }
+
+    /// <summary>
+    /// Builds embed texts for all chunks of one note in emitted order, so the caller does not have to
+    /// track the first-chunk-of-note rule itself. Chunk identity (<see cref="NoteChunk.ChunkId"/>) is
+    /// not affected by the variant.
+    /// </summary>
+    /// <param name="title">Note title.</param>
+    /// <param name="chunks">Chunks of one note, in the order returned by <see cref="Chunk"/>.</param>
+    /// <param name="tags">Note tags.</param>
+    /// <param name="variant">Embed text variant.</param>
+    /// <returns>One embed text per chunk, in the same order.</returns>
+    public static IReadOnlyList<string> BuildEmbedTexts(
+        string title,
+        IReadOnlyList<NoteChunk> chunks,
+        IReadOnlyList<string>? tags = null,
+        string variant = VariantTitleHeader)
+    {
+        ArgumentNullException.ThrowIfNull(title);
+        ArgumentNullException.ThrowIfNull(chunks);
+
+        var embedTexts = new List<string>(chunks.Count);
+        for (var i = 0; i < chunks.Count; i++)
+        {
+            embedTexts.Add(BuildEmbedText(
+                title,
+                chunks[i].HeaderBreadcrumb,
+                chunks[i].Body,
+                tags,
+                variant,
+                isFirstChunkOfNote: i == 0));
+        }
+
+        return embedTexts;
     }
 
     public static string ComputeChunkId(string normalizedPath, string anchor)
@@ -89,15 +146,37 @@ public static partial class MarkdownChunker
         return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 
+    private static string BuildTitleHeaderEmbedText(
+        string title,
+        string headerBreadcrumb,
+        string body)
+        => string.IsNullOrWhiteSpace(headerBreadcrumb)
+            ? $"{title}\n{body}"
+            : $"{title}\n{headerBreadcrumb}\n{body}";
+
+    private static string BuildTitleOnceEmbedText(
+        string title,
+        string headerBreadcrumb,
+        string body,
+        bool isFirstChunkOfNote)
+    {
+        if (isFirstChunkOfNote)
+        {
+            return BuildTitleHeaderEmbedText(title, headerBreadcrumb, body);
+        }
+
+        return string.IsNullOrWhiteSpace(headerBreadcrumb)
+            ? body
+            : $"{headerBreadcrumb}\n{body}";
+    }
+
     private static string BuildTitleHeaderTagsEmbedText(
         string title,
         string headerBreadcrumb,
         string body,
         IReadOnlyList<string>? tags)
     {
-        var baseText = string.IsNullOrWhiteSpace(headerBreadcrumb)
-            ? $"{title}\n{body}"
-            : $"{title}\n{headerBreadcrumb}\n{body}";
+        var baseText = BuildTitleHeaderEmbedText(title, headerBreadcrumb, body);
 
         if (tags is not { Count: > 0 })
         {

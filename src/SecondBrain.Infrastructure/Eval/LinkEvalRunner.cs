@@ -115,12 +115,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
-    private static readonly HashSet<string> RussianCaseEndings = new(StringComparer.Ordinal)
-    {
-        "", "а", "я", "у", "ю", "ом", "ем", "ём", "ой", "ей", "ою", "ею",
-        "е", "и", "ы", "ь", "ов", "ев", "ам", "ям", "ами", "ями", "ах", "ях"
-    };
-
     public static IReadOnlyList<AblationConfig> StandardAblationConfigs { get; } =
     [
         new AblationConfig("L", Lexical: true, Vector: false, Graph: false, Llm: false, ChunkTextVariant: "title_header", CosineThreshold: 0.92, MarginDelta: 0.03),
@@ -128,6 +122,23 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         new AblationConfig("H", Lexical: true, Vector: true, Graph: false, Llm: false, ChunkTextVariant: "title_header", CosineThreshold: 0.92, MarginDelta: 0.03),
         new AblationConfig("H+G", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: "title_header", CosineThreshold: 0.92, MarginDelta: 0.03),
         new AblationConfig("H+G+LLM", Lexical: true, Vector: true, Graph: true, Llm: true, ChunkTextVariant: "title_header", CosineThreshold: 0.92, MarginDelta: 0.03)
+    ];
+
+    /// <summary>
+    /// Ablation set for the chunker track (TD): hybrid search with graph boost and no LLM.
+    /// All four configurations differ only by <see cref="AblationConfig.ChunkTextVariant"/>, so one run
+    /// compares how the embed text of a chunk changes recall and hard negatives.
+    /// </summary>
+    /// <remarks>
+    /// The index and the vectors are cached per variant inside <see cref="RunAsync"/>, so a single run
+    /// builds four indexes and pays the embedding cost for the variants of the corpus once.
+    /// </remarks>
+    public static IReadOnlyList<AblationConfig> ChunkerAblationConfigs { get; } =
+    [
+        new AblationConfig($"H+G:{MarkdownChunker.VariantBodyOnly}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantBodyOnly, CosineThreshold: 0.92, MarginDelta: 0.03),
+        new AblationConfig($"H+G:{MarkdownChunker.VariantTitleOnce}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantTitleOnce, CosineThreshold: 0.92, MarginDelta: 0.03),
+        new AblationConfig($"H+G:{MarkdownChunker.VariantTitleHeader}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantTitleHeader, CosineThreshold: 0.92, MarginDelta: 0.03),
+        new AblationConfig($"H+G:{MarkdownChunker.VariantTitleHeaderTags}", Lexical: true, Vector: true, Graph: true, Llm: false, ChunkTextVariant: MarkdownChunker.VariantTitleHeaderTags, CosineThreshold: 0.92, MarginDelta: 0.03)
     ];
 
     private readonly string _vaultRoot;
@@ -201,7 +212,7 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
         string promptHash = ComputePromptHash();
         Dictionary<string, NoteDocument> corpusByPath = BuildCorpusLookup(_corpus);
-        List<CorpusAliasEntry> corpusAliases = BuildCorpusAliases(_corpus);
+        var mentionResolver = new MentionResolver(corpusByPath);
 
         string tempRoot = Path.Combine(Path.GetTempPath(), $"secondbrain-linkeval-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
@@ -417,11 +428,10 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                             cfg.Graph);
                     }
 
-                    Dictionary<string, string> resolvedMentions = ResolveMentionsDeterministic(
+                    IReadOnlyDictionary<string, string> resolvedMentions = mentionResolver.Resolve(
                         evalCase.Input,
                         retrievedTop10,
-                        corpusByPath,
-                        corpusAliases);
+                        corpusByPath);
 
                     sw.Stop();
 
@@ -1081,6 +1091,10 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                 ORDER BY path, chunk_index;
                 """;
 
+            // Rows come ordered by path and chunk_index, so the first row of a new path is the first
+            // emitted chunk of that note. Variant 'title_once' depends on this flag.
+            string? previousPath = null;
+
             await using SqliteDataReader reader = await selectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
@@ -1095,7 +1109,10 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
                     throw new InvalidOperationException($"Indexed chunk '{chunkId}' refers to missing corpus path '{path}'.");
                 }
 
-                string embedText = BuildChunkEmbedText(doc, breadcrumb, body, variantCtx.Variant);
+                bool isFirstChunkOfNote = !string.Equals(path, previousPath, StringComparison.Ordinal);
+                previousPath = path;
+
+                string embedText = BuildChunkEmbedText(doc, breadcrumb, body, variantCtx.Variant, isFirstChunkOfNote);
                 chunkEntries.Add(new StoredChunkRow(chunkId, path, embedText));
                 embedTexts.Add(embedText);
             }
@@ -1411,301 +1428,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         return titles;
     }
 
-    private static Dictionary<string, string> ResolveMentionsDeterministic(
-        string inputText,
-        IReadOnlyList<string> retrievedTop10,
-        IReadOnlyDictionary<string, NoteDocument> corpusByPath,
-        IReadOnlyList<CorpusAliasEntry> corpusAliases)
-    {
-        var resolved = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (string.IsNullOrWhiteSpace(inputText) || corpusAliases.Count == 0)
-        {
-            return resolved;
-        }
-
-        var topRank = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (int i = 0; i < retrievedTop10.Count; i++)
-        {
-            topRank.TryAdd(retrievedTop10[i], i);
-        }
-
-        List<InputTokenSpan> inputTokens = TokenizeWithSpans(inputText);
-
-        // Pass 1: exact boundary-safe surface substring matches (full titles first, then sub-aliases).
-        foreach (CorpusAliasEntry entry in corpusAliases)
-        {
-            if (entry.Alias.Length < 2)
-            {
-                continue;
-            }
-
-            int idx = FindExactBoundaryMatch(inputText, entry.Alias);
-            if (idx >= 0)
-            {
-                string surface = inputText.Substring(idx, entry.Alias.Length);
-                string bestPath = ChooseBestTargetPath(entry, topRank);
-                resolved.TryAdd(surface, bestPath);
-                resolved.TryAdd(entry.Alias, bestPath);
-                if (!entry.IsSubAlias &&
-                    corpusByPath.TryGetValue(bestPath, out NoteDocument? doc) &&
-                    !string.IsNullOrWhiteSpace(doc.Metadata.Title))
-                {
-                    resolved.TryAdd(doc.Metadata.Title, bestPath);
-                }
-            }
-        }
-
-        // Pass 2: normalized token-sequence matches (captures Russian inflection via RuNormalizer).
-        if (inputTokens.Count > 0)
-        {
-            foreach (CorpusAliasEntry entry in corpusAliases)
-            {
-                IReadOnlyList<string> aliasTokens = entry.NormalizedTokens;
-                if (aliasTokens.Count == 0)
-                {
-                    continue;
-                }
-
-                if (aliasTokens.Count == 1 && aliasTokens[0].Length < 3)
-                {
-                    continue;
-                }
-
-                for (int i = 0; i <= inputTokens.Count - aliasTokens.Count; i++)
-                {
-                    bool matched = true;
-                    for (int j = 0; j < aliasTokens.Count; j++)
-                    {
-                        if (!string.Equals(inputTokens[i + j].Normalized, aliasTokens[j], StringComparison.Ordinal))
-                        {
-                            matched = false;
-                            break;
-                        }
-                    }
-
-                    if (!matched)
-                    {
-                        continue;
-                    }
-
-                    int start = inputTokens[i].Start;
-                    int end = inputTokens[i + aliasTokens.Count - 1].End;
-                    string surface = inputText[start..end];
-                    string bestPath = ChooseBestTargetPath(entry, topRank);
-
-                    resolved.TryAdd(surface, bestPath);
-                    resolved.TryAdd(entry.Alias, bestPath);
-                    if (!entry.IsSubAlias &&
-                        corpusByPath.TryGetValue(bestPath, out NoteDocument? doc) &&
-                        !string.IsNullOrWhiteSpace(doc.Metadata.Title))
-                    {
-                        resolved.TryAdd(doc.Metadata.Title, bestPath);
-                    }
-
-                    break;
-                }
-            }
-
-            // Pass 3: exact Russian noun/case-ending fallback for single-word aliases (handles short proper names).
-            foreach (CorpusAliasEntry entry in corpusAliases)
-            {
-                if (entry.NormalizedTokens.Count != 1 || entry.Alias.Length < 4 || entry.Alias.Contains(' '))
-                {
-                    continue;
-                }
-
-                string aliasLower = entry.Alias.ToLowerInvariant().Replace('ё', 'е');
-                for (int i = 0; i < inputTokens.Count; i++)
-                {
-                    InputTokenSpan tok = inputTokens[i];
-                    if (IsRussianCaseInflection(aliasLower, tok.RawLower))
-                    {
-                        string surface = inputText[tok.Start..tok.End];
-                        string bestPath = ChooseBestTargetPath(entry, topRank);
-                        resolved.TryAdd(surface, bestPath);
-                        resolved.TryAdd(entry.Alias, bestPath);
-                        break;
-                    }
-                }
-            }
-        }
-
-        return resolved;
-    }
-
-    private static bool IsRussianCaseInflection(string aliasLower, string wordLower)
-    {
-        if (aliasLower.Length < 4 || wordLower.Length < 3)
-        {
-            return false;
-        }
-
-        char last = aliasLower[^1];
-        string stemBase = last is 'а' or 'я' or 'о' or 'е' or 'ь' or 'й' or 'ы' or 'и'
-            ? aliasLower[..^1]
-            : aliasLower;
-
-        if (stemBase.Length < 3 || !wordLower.StartsWith(stemBase, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        string suffix = wordLower[stemBase.Length..];
-        return RussianCaseEndings.Contains(suffix);
-    }
-
-    private static string ChooseBestTargetPath(
-        CorpusAliasEntry entry,
-        IReadOnlyDictionary<string, int> topRank)
-    {
-        IReadOnlyList<AliasTargetInfo> targets = entry.Targets;
-        if (targets.Count == 1)
-        {
-            return targets[0].Path;
-        }
-
-        AliasTargetInfo best = targets[0];
-        int bestRank = topRank.TryGetValue(best.Path, out int r0) ? r0 : int.MaxValue;
-        bool bestInTop = bestRank != int.MaxValue;
-
-        for (int i = 1; i < targets.Count; i++)
-        {
-            AliasTargetInfo candidate = targets[i];
-            int candRank = topRank.TryGetValue(candidate.Path, out int rc) ? rc : int.MaxValue;
-            bool candInTop = candRank != int.MaxValue;
-
-            if (candInTop != bestInTop)
-            {
-                if (candInTop)
-                {
-                    best = candidate;
-                    bestRank = candRank;
-                    bestInTop = true;
-                }
-
-                continue;
-            }
-
-            if (entry.IsSubAlias && candidate.IsMap != best.IsMap)
-            {
-                if (!candidate.IsMap)
-                {
-                    best = candidate;
-                    bestRank = candRank;
-                }
-
-                continue;
-            }
-
-            if (candRank != bestRank)
-            {
-                if (candRank < bestRank)
-                {
-                    best = candidate;
-                    bestRank = candRank;
-                }
-
-                continue;
-            }
-
-            if (candidate.TitleTokenCount != best.TitleTokenCount)
-            {
-                if (candidate.TitleTokenCount < best.TitleTokenCount)
-                {
-                    best = candidate;
-                }
-
-                continue;
-            }
-
-            if (string.CompareOrdinal(candidate.Path, best.Path) < 0)
-            {
-                best = candidate;
-            }
-        }
-
-        return best.Path;
-    }
-
-    private static int FindExactBoundaryMatch(string text, string pattern)
-    {
-        int startIndex = 0;
-        while (startIndex <= text.Length - pattern.Length)
-        {
-            int found = text.IndexOf(pattern, startIndex, StringComparison.OrdinalIgnoreCase);
-            if (found < 0)
-            {
-                return -1;
-            }
-
-            bool leftOk = found == 0 || !char.IsLetterOrDigit(text[found - 1]);
-            int after = found + pattern.Length;
-            bool rightOk = after >= text.Length || !char.IsLetterOrDigit(text[after]);
-
-            if (leftOk && rightOk)
-            {
-                return found;
-            }
-
-            startIndex = found + 1;
-        }
-
-        return -1;
-    }
-
-    private static List<InputTokenSpan> TokenizeWithSpans(string text)
-    {
-        var tokens = new List<InputTokenSpan>();
-        int i = 0;
-
-        while (i < text.Length)
-        {
-            while (i < text.Length && !char.IsLetterOrDigit(text[i]))
-            {
-                i++;
-            }
-
-            if (i >= text.Length)
-            {
-                break;
-            }
-
-            int start = i;
-            while (i < text.Length && char.IsLetterOrDigit(text[i]))
-            {
-                i++;
-            }
-
-            string raw = text[start..i];
-            string rawLower = raw.ToLowerInvariant().Replace('ё', 'е');
-            IReadOnlyList<string> normalizedParts = RuNormalizer.TokenizeNormalized(raw);
-            if (normalizedParts.Count == 1 && normalizedParts[0].Length > 0)
-            {
-                tokens.Add(new InputTokenSpan(start, i, rawLower, normalizedParts[0]));
-            }
-            else if (normalizedParts.Count == 0)
-            {
-                string fallback = RuNormalizer.NormalizeForSearch(raw);
-                if (fallback.Length > 0)
-                {
-                    tokens.Add(new InputTokenSpan(start, i, rawLower, fallback));
-                }
-            }
-            else
-            {
-                foreach (string part in normalizedParts)
-                {
-                    if (part.Length > 0)
-                    {
-                        tokens.Add(new InputTokenSpan(start, i, rawLower, part));
-                    }
-                }
-            }
-        }
-
-        return tokens;
-    }
-
     private static Dictionary<string, NoteDocument> BuildCorpusLookup(IReadOnlyList<NoteDocument> corpus)
     {
         var map = new Dictionary<string, NoteDocument>(corpus.Count, StringComparer.Ordinal);
@@ -1720,159 +1442,19 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
         return map;
     }
 
-    private static List<CorpusAliasEntry> BuildCorpusAliases(IReadOnlyList<NoteDocument> corpus)
-    {
-        var grouped = new Dictionary<(string Alias, bool IsSubAlias), Dictionary<string, AliasTargetInfo>>(AliasKeyComparer.Instance);
-
-        foreach (NoteDocument doc in corpus)
-        {
-            string path = NormalizePath(doc.Path);
-            bool isMap = IsMapNote(doc);
-            string title = doc.Metadata.Title.Trim();
-            int titleTokenCount = string.IsNullOrWhiteSpace(title)
-                ? int.MaxValue
-                : RuNormalizer.TokenizeNormalized(title).Count;
-
-            var targetInfo = new AliasTargetInfo(path, isMap, titleTokenCount);
-
-            if (!string.IsNullOrWhiteSpace(title))
-            {
-                AddAliasTarget(grouped, title, isSubAlias: false, targetInfo);
-                foreach (string subAlias in ExtractTitleSubAliases(title, doc.Metadata.Type))
-                {
-                    AddAliasTarget(grouped, subAlias, isSubAlias: true, targetInfo);
-                }
-            }
-
-            string stem = Path.GetFileNameWithoutExtension(path).Trim();
-            if (stem.Length >= 2)
-            {
-                AddAliasTarget(grouped, stem, isSubAlias: false, targetInfo);
-            }
-        }
-
-        return grouped
-            .Select(static kvp => new CorpusAliasEntry(
-                Alias: kvp.Key.Alias,
-                IsSubAlias: kvp.Key.IsSubAlias,
-                NormalizedTokens: RuNormalizer.TokenizeNormalized(kvp.Key.Alias),
-                Targets: kvp.Value.Values.OrderBy(static t => t.Path, StringComparer.Ordinal).ToArray()))
-            .OrderBy(static entry => entry.IsSubAlias)
-            .ThenByDescending(static entry => entry.NormalizedTokens.Count)
-            .ThenByDescending(static entry => entry.Alias.Length)
-            .ThenBy(static entry => entry.Alias, StringComparer.Ordinal)
-            .ToList();
-    }
-
-    private static IReadOnlyList<string> ExtractTitleSubAliases(string title, NoteType noteType)
-    {
-        List<string> words = SplitPreservingHyphens(title);
-        if (words.Count == 0)
-        {
-            return Array.Empty<string>();
-        }
-
-        bool isPerson = string.Equals(noteType.ToString(), "person", StringComparison.OrdinalIgnoreCase);
-        var result = new List<string>();
-
-        for (int i = 0; i < words.Count; i++)
-        {
-            string word = words[i];
-            if (word.Length < 3)
-            {
-                continue;
-            }
-
-            if (isPerson)
-            {
-                result.Add(word);
-                continue;
-            }
-
-            if (ContainsAsciiLetter(word))
-            {
-                result.Add(word);
-                continue;
-            }
-
-            if (i > 0 && word.Length >= 4 && char.IsUpper(word[0]))
-            {
-                result.Add(word);
-            }
-        }
-
-        return result;
-    }
-
-    private static List<string> SplitPreservingHyphens(string text)
-    {
-        var words = new List<string>();
-        int i = 0;
-        while (i < text.Length)
-        {
-            while (i < text.Length && !char.IsLetterOrDigit(text[i]))
-            {
-                i++;
-            }
-
-            if (i >= text.Length)
-            {
-                break;
-            }
-
-            int start = i;
-            while (i < text.Length &&
-                   (char.IsLetterOrDigit(text[i]) ||
-                    (text[i] == '-' && i + 1 < text.Length && char.IsLetterOrDigit(text[i + 1]))))
-            {
-                i++;
-            }
-
-            string token = text[start..i].Trim('-');
-            if (token.Length > 0)
-            {
-                words.Add(token);
-            }
-        }
-
-        return words;
-    }
-
-    private static bool ContainsAsciiLetter(string token)
-    {
-        for (int i = 0; i < token.Length; i++)
-        {
-            if (char.IsAsciiLetter(token[i]))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static void AddAliasTarget(
-        Dictionary<(string Alias, bool IsSubAlias), Dictionary<string, AliasTargetInfo>> grouped,
-        string alias,
-        bool isSubAlias,
-        AliasTargetInfo target)
-    {
-        var key = (alias, isSubAlias);
-        if (!grouped.TryGetValue(key, out Dictionary<string, AliasTargetInfo>? targets))
-        {
-            targets = new Dictionary<string, AliasTargetInfo>(StringComparer.Ordinal);
-            grouped[key] = targets;
-        }
-
-        targets.TryAdd(target.Path, target);
-    }
-
     private static string BuildChunkEmbedText(
         NoteDocument doc,
         string headerBreadcrumb,
         string body,
-        string variant)
-        => MarkdownChunker.BuildEmbedText(doc.Metadata.Title, headerBreadcrumb, body, doc.Metadata.Tags, variant);
+        string variant,
+        bool isFirstChunkOfNote)
+        => MarkdownChunker.BuildEmbedText(
+            doc.Metadata.Title,
+            headerBreadcrumb,
+            body,
+            doc.Metadata.Tags,
+            variant,
+            isFirstChunkOfNote);
 
     private static string NormalizeVariant(string? variant)
         => string.IsNullOrWhiteSpace(variant) ? "title_header" : variant.Trim();
@@ -2050,18 +1632,6 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
             $"| {configName} | {metricName} | {a} | {b} | {sign}{delta} |"));
     }
 
-    private sealed class AliasKeyComparer : IEqualityComparer<(string Alias, bool IsSubAlias)>
-    {
-        public static AliasKeyComparer Instance { get; } = new();
-
-        public bool Equals((string Alias, bool IsSubAlias) x, (string Alias, bool IsSubAlias) y)
-            => x.IsSubAlias == y.IsSubAlias &&
-               string.Equals(x.Alias, y.Alias, StringComparison.OrdinalIgnoreCase);
-
-        public int GetHashCode((string Alias, bool IsSubAlias) obj)
-            => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Alias), obj.IsSubAlias);
-    }
-
     private sealed class VariantIndexContext(string variant, string dbPath, SqliteVaultIndex index)
     {
         public string Variant { get; } = variant;
@@ -2073,13 +1643,4 @@ public sealed class LinkEvalRunner : ILinkEvalRunner
 
     private sealed record StoredChunkRow(string ChunkId, string Path, string EmbedText);
 
-    private sealed record AliasTargetInfo(string Path, bool IsMap, int TitleTokenCount);
-
-    private sealed record CorpusAliasEntry(
-        string Alias,
-        bool IsSubAlias,
-        IReadOnlyList<string> NormalizedTokens,
-        IReadOnlyList<AliasTargetInfo> Targets);
-
-    private sealed record InputTokenSpan(int Start, int End, string RawLower, string Normalized);
 }

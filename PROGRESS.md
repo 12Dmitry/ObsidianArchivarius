@@ -36,6 +36,14 @@
 - [x] Раннер — только трейс-поля: `LlmParsedSelection` заполняется сводкой оставшихся путей, лейбл трейса `LLM RejectedCandidates`, док-комментарий `RejectedHallucinations` (теперь = явные отклонения; порядковых галлюцинаций в новом режиме структурно нет)
 - [x] Тесты переписаны: фильтр — микс вердиктов / полный отказ / `related=null` / битый JSON / таймаут кандидата / бюджеты промптов / `MaxConcurrency` (кейс и батч) / NDJSON-формат / пустой список кандидатов / стабильность; раннер — мок `LlmRelatedVerdict`, по-кандидатные промпты (≤ 500 симв., без `[type:map]`), новые трейс-лейблы
 - [ ] `dotnet build SecondBrain.slnx -warnaserror && dotnet test` — прогон на стороне пользователя (в этой сессии недоступен), итерируем по выводу до зелёного
+## Track TD — MarkdownChunker: вариант `title_once` и набор конфигов (track/td-chunker)
+- [x] `MarkdownChunker.VariantTitleOnce = "title_once"`: заголовок заметки только в первом чанке заметки, крошка родительских заголовков — в каждом чанке; правило первого чанка зафиксировано в xml-doc и тестом
+- [x] `MarkdownChunker.BuildEmbedText(..., bool isFirstChunkOfNote = true)` — существующие сигнатуры и `TextProcessingAndChunkerTests` не сломаны; `BuildEmbedTexts` строит тексты для всех чанков одной заметки
+- [x] `LinkEvalRunner.ChunkerAblationConfigs` — четыре конфигурации `H+G:{variant}` (Lexical+Vector+Graph, Llm=false), отличаются только `ChunkTextVariant`; `StandardAblationConfigs` без изменений
+- [x] `LinkEvalRunner` прокидывает `isFirstChunkOfNote` в тексты эмбеддинга (первая строка пути в выборке `ORDER BY path, chunk_index`)
+- [x] CLI: `eval --live --chunk-variants` (новый флаг, старое поведение `eval --live` сохранено); `--chunk-variants` без `--live` — ошибка
+- [x] `tests/SecondBrain.Tests/Indexing/ChunkerVariantsTests.cs` — 5 тестов (4 варианта на многосекционной заметке, отсутствие frontmatter/тегов, идентичность `ChunkId`, состав `ChunkerAblationConfigs`, прогон раннера с четырьмя вариантами)
+- [x] Gate: `dotnet build SecondBrain.slnx -warnaserror` — 0 warnings; `dotnet test --filter "FullyQualifiedName!~Tests.Live"` — 245/245 зелёные
 
 ---
 | Этап | Что уже собрано и проверено | Ключевая гарантия |
@@ -56,3 +64,12 @@
 Безопасная запись, UnknownKeys, ManagedBlocks, откат    Полностью готово (P2–P3)        Чужие YAML-поля не теряются, updated не трогается без повода, ручные правки вне <!-- brain:X:begin/end --> неприкосновенны, мульти-операции откатываются целиком (WritePlanExecutor + JsonlWriteJournal).
 CLI (doctor / show / rebuild-index)     Следующий шаг (T4c-2)   Пока Program.cs — заглушка. Сделаем самописный диспетчер (~80 строк, без System.CommandLine).
 LLM, bge-m3, Eval/абляция, Insight      Дальше (P5–P8)  Пока нет локальных моделей (Ollama), векторного поиска vec0/RRF, контура метрик §8 (LinkEvalRunner) и сценария инсайтов.
+## Трек TC (track/tc-mentions2)
+- [x] Резолвер упоминаний вынесен из `LinkEvalRunner` в `src/SecondBrain.Infrastructure/Linking/MentionResolver.cs` (контракт `Resolve(inputText, retrievedTop10, corpusByPath)`); индекс алиасов строится один раз в конструкторе.
+- [x] Падежные формы полных имён: n-граммы 1–3 токена по основам `RuStemmer` + падежная основа для коротких имён; перекрытые под-спаны не резолвятся отдельно.
+- [x] Коллокации «прилагательное + существительное» из заголовков («ранний/поздний Витгенштейн») бьют униграмму по длине спана.
+- [x] Тесты: `tests/SecondBrain.Tests/Linking/MentionResolverTests.cs` (без Ollama).
+ - [x] Оффлайн-эвал: build+test и `eval` прогоняет пользователь; цель MentionAccuracy ≥ 0.95.
+
+## Анализ регрессии резолвинга упоминаний (`MentionResolver`)
+- [x] Зафиксирован анализ детерминированного поведения резолвера упоминаний в отдельном документе: [docs/eval/mention-resolution-regression.md](docs/eval/mention-resolution-regression.md). Рассмотрены причины смещения приоритета для неоднозначного упоминания «SecondBrain» в кейсе `m-person-tech` конфигурации `L` на карту архитектуры и обновлен тест в `LinkEvalRunnerTests.cs`.
