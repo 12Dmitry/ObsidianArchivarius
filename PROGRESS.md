@@ -28,6 +28,15 @@
 - [x] Gate: `dotnet build SecondBrain.slnx -warnaserror` — 0 warnings; офлайн-прогон `dotnet test` — 236/236 зелёные (`Tests.Live` требует Ollama, исключены); CLI smoke `eval` офлайн работает
 - [x] Замороженный `SecondBrain.Core` не изменён; форматы заметок (frontmatter, `<!-- brain:X:begin/end -->`) без изменений
 
+## Track TD — MarkdownChunker: вариант `title_once` и набор конфигов (track/td-chunker)
+- [x] `MarkdownChunker.VariantTitleOnce = "title_once"`: заголовок заметки только в первом чанке заметки, крошка родительских заголовков — в каждом чанке; правило первого чанка зафиксировано в xml-doc и тестом
+- [x] `MarkdownChunker.BuildEmbedText(..., bool isFirstChunkOfNote = true)` — существующие сигнатуры и `TextProcessingAndChunkerTests` не сломаны; `BuildEmbedTexts` строит тексты для всех чанков одной заметки
+- [x] `LinkEvalRunner.ChunkerAblationConfigs` — четыре конфигурации `H+G:{variant}` (Lexical+Vector+Graph, Llm=false), отличаются только `ChunkTextVariant`; `StandardAblationConfigs` без изменений
+- [x] `LinkEvalRunner` прокидывает `isFirstChunkOfNote` в тексты эмбеддинга (первая строка пути в выборке `ORDER BY path, chunk_index`)
+- [x] CLI: `eval --live --chunk-variants` (новый флаг, старое поведение `eval --live` сохранено); `--chunk-variants` без `--live` — ошибка
+- [x] `tests/SecondBrain.Tests/Indexing/ChunkerVariantsTests.cs` — 5 тестов (4 варианта на многосекционной заметке, отсутствие frontmatter/тегов, идентичность `ChunkId`, состав `ChunkerAblationConfigs`, прогон раннера с четырьмя вариантами)
+- [x] Gate: `dotnet build SecondBrain.slnx -warnaserror` — 0 warnings; `dotnet test --filter "FullyQualifiedName!~Tests.Live"` — 245/245 зелёные
+
 ---
 | Этап | Что уже собрано и проверено | Ключевая гарантия |
 | :--- | :--- | :--- |
