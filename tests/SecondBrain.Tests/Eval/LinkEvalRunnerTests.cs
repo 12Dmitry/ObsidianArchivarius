@@ -1,11 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -26,7 +25,6 @@ public sealed class LinkEvalRunnerTests(ITestOutputHelper output)
 {
 private static readonly DateTimeOffset BaseNow = new(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
 private readonly ITestOutputHelper _output = output;
-private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     [Fact]
     public async Task RunAsync_RunsFiveAblationConfigs_ReusesVectors_RejectsOutOfCandidateLinks_AndWritesReports()
@@ -51,14 +49,15 @@ private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", Re
             MaxOutputTokens: 512,
             TimeoutSeconds: 60));
 
-        // LLM-контур идёт через LlmKeepSelection (closed world, {"keep":[номера 1..N]});
-        // 99 — вне диапазона шортлиста, валидатор обязан его отсечь и посчитать.
-        chatClient.ExtractAsync<LlmKeepSelection>(
+        // TA2: LLM-контур по-кандидатный (closed world, {"related":true|false}); вердикт false
+        // для каждого кандидата → RejectedOrdinals = все номера шортлиста, ProposedLinks пуст.
+        // Галлюцинации номеров в новом режиме структурно невозможны: ответ-тип — только булево поле related.
+        chatClient.ExtractAsync<LlmRelatedVerdict>(
                 Arg.Any<string>(),
                 Arg.Do<string>(prompt => capturedUserPrompts.Add(prompt)),
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
-            .Returns(new LlmKeepSelection([1, 99]));
+            .Returns(new LlmRelatedVerdict(false));
 
         chatClient.ExtractAsync<DedupArbitrationResponse>(
                 Arg.Any<string>(),
@@ -107,25 +106,21 @@ private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", Re
         vector.Metrics.FalseSplits.Should().Be(0);
         hybrid.Metrics.FalseMerges.Should().Be(0);
 
-        // Closed-world linking: out-of-range ordinal 99 is rejected by the validator; OutOfCandidateLinks == 0.
+        // Closed-world linking: LLM отвечает только по переданным кандидатам; OutOfCandidateLinks == 0.
         hybridGraphLlm.Metrics.OutOfCandidateLinks.Should().Be(0);
         hybridGraphLlm.Metrics.ArbitrationRate.Should().BeGreaterThan(0.0);
         hybridGraphLlm.Metrics.StabilityJaccard.Should().Be(1.0);
         hybridGraphLlm.PromptTokens.Should().BeGreaterThan(0);
         hybridGraphLlm.PromptHash.Should().HaveLength(64);
 
-        // Захват промптов LlmKeepSelection: шортлист закрытого мира в формате «N. <title> — <выжимка>».
+        // TA2: промпт по-кандидатный — пара «вход ↔ один кандидат» в бюджете ≤ 500 символов;
+        // контекст up-карт ([type:map]) в короткий промпт не входит, up-карты остаются детерминированными.
         capturedUserPrompts.Should().NotBeEmpty();
         capturedUserPrompts.Should().OnlyContain(p => p.Contains("Входная заметка:", StringComparison.Ordinal));
-        capturedUserPrompts.Should().OnlyContain(p => p.Contains("Кандидаты:", StringComparison.Ordinal));
-        capturedUserPrompts.Should().OnlyContain(p => p
-            .Split('\n')
-            .Where(line => line.Length > 0 && char.IsDigit(line[0]))
-            .All(line => ShortlistLineRegex.IsMatch(line)));
-
-        // Заголовки up-карт попадают в промпт только как контекст с маркером [type:map]
-        // (назначаются кодом, в выбор keep не входят).
-        capturedUserPrompts.Should().Contain(p => p.Contains("[type:map]", StringComparison.Ordinal));
+        capturedUserPrompts.Should().OnlyContain(p => p.Contains("Заметка-кандидат «", StringComparison.Ordinal));
+        capturedUserPrompts.Should().OnlyContain(p => p.Contains("Связана ли она по теме с входной заметкой? Ответ строго JSON.", StringComparison.Ordinal));
+        capturedUserPrompts.Should().OnlyContain(p => p.Length <= 500);
+        capturedUserPrompts.Should().OnlyContain(p => !p.Contains("[type:map]", StringComparison.Ordinal));
 
         // Reports and detailed trace logs persisted atomically under .brain/eval/.
         runner.LastReportJsonPath.Should().NotBeNullOrWhiteSpace();
@@ -167,8 +162,11 @@ private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", Re
 
         string traceLogText = await File.ReadAllTextAsync(runner.LastTraceLogPath!);
         traceLogText.Should().Contain("CONFIG: H+G+LLM");
+        traceLogText.Should().Contain("LLM Shortlist:");
         traceLogText.Should().Contain("LLM RawResponse:");
-        traceLogText.Should().Contain("LLM RejectedOutOfCandidateTokens: [99");
+        traceLogText.Should().Contain("\"related\":false");
+        traceLogText.Should().Contain("LLM ParsedSelection:");
+        traceLogText.Should().Contain("LLM RejectedCandidates: [1");
     }
 
     [Fact]
@@ -339,12 +337,12 @@ private static readonly Regex ShortlistLineRegex = new("^\\d+\\. .+ — .+$", Re
             .Returns(new float[] { 0.80f, 0.60f, 0.0f, 0.0f });
 
         var chatClient = Substitute.For<IChatClient>();
-        chatClient.ExtractAsync<LlmKeepSelection>(
+        chatClient.ExtractAsync<LlmRelatedVerdict>(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<CancellationToken>())
-            .Returns(new LlmKeepSelection([1]));
+            .Returns(new LlmRelatedVerdict(true));
 
         chatClient.ExtractAsync<DedupArbitrationResponse>(
                 Arg.Any<string>(),
