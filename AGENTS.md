@@ -118,10 +118,12 @@ dotnet test SecondBrain.slnx --no-build
 dotnet run --project src/SecondBrain.Cli -- help
 dotnet run --project src/SecondBrain.Cli -- doctor --live        # проверка Ollama и эмбеддера
 dotnet run --project src/SecondBrain.Cli -- search "<запрос>" --limit 8
-dotnet run --project src/SecondBrain.Cli -- eval                 # офлайн: первая конфигурация
-dotnet run --project src/SecondBrain.Cli -- eval --live          # все конфигурации
-dotnet run --project src/SecondBrain.Cli -- eval --compare a.json b.json
-dotnet run --project src/SecondBrain.Cli -- rebuild-index
+dotnet run --project src/SecondBrain.Cli -- eval                 # офлайн: прогон 1 конфигурации на gold-наборе
+dotnet run --project src/SecondBrain.Cli -- eval --live          # живой прогон всех 5 конфигураций абляции
+dotnet run --project src/SecondBrain.Cli -- eval --compare a.json b.json # сравнение двух отчётов eval
+dotnet run --project src/SecondBrain.Cli -- rebuild-index        # переиндексация хранилища (SQLite)
+dotnet run --project src/SecondBrain.Cli -- eval --live --metrics-log # прогон всех конфигов + запись в runs.jsonl
+dotnet run --project src/SecondBrain.Cli -- eval --metrics-report <count> # генерация Markdown-таблицы из последних записей журнала
 ```
 
 Переменные окружения: `SECONDBRAIN_VAULT` (путь к хранилищу), `SECONDBRAIN_OLLAMA_URL`
@@ -130,6 +132,8 @@ dotnet run --project src/SecondBrain.Cli -- rebuild-index
 
 CI нет: арбитр качества — локальный прогон `dotnet build SecondBrain.slnx -warnaserror &&
 dotnet test SecondBrain.slnx --no-build` (см. §9.3).
+
+Переменные окружения для eval: `SECONDBRAIN_EVAL_GATE_ENABLED` (true/false).
 
 ## 7. Метрики и регрессионный гейт
 
