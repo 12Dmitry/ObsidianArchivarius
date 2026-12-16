@@ -1014,6 +1014,11 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
         var compareMode = false;
         string? compareA = null;
         string? compareB = null;
+        var metricsLog = false;
+        var metricsReport = false;
+        var lastProvided = false;
+        string? metricsLogPath = null;
+        var metricsLastCount = 10;
         var endOfOptions = false;
 
         for (var i = startIndex; i < args.Length; i++)
@@ -1072,6 +1077,55 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
                 continue;
             }
 
+            if (!endOfOptions && arg == "--metrics-log")
+            {
+                metricsLog = true;
+                continue;
+            }
+
+            if (!endOfOptions && arg == "--metrics-report")
+            {
+                metricsReport = true;
+                continue;
+            }
+
+            if (!endOfOptions && TryParseValueFlag(args, ref i, "--metrics-log-path", out var metricsLogPathValue, out var metricsLogPathError))
+            {
+                if (metricsLogPathError is not null)
+                {
+                    await _stderr.WriteLineAsync(metricsLogPathError.AsMemory(), ct).ConfigureAwait(false);
+                    return 1;
+                }
+
+                if (string.IsNullOrWhiteSpace(metricsLogPathValue))
+                {
+                    await _stderr.WriteLineAsync("Option '--metrics-log-path' requires a non-empty file path.".AsMemory(), ct).ConfigureAwait(false);
+                    return 1;
+                }
+
+                metricsLogPath = metricsLogPathValue;
+                continue;
+            }
+
+            if (!endOfOptions && TryParseValueFlag(args, ref i, "--last", out var lastCountValue, out var lastCountError))
+            {
+                if (lastCountError is not null)
+                {
+                    await _stderr.WriteLineAsync(lastCountError.AsMemory(), ct).ConfigureAwait(false);
+                    return 1;
+                }
+
+                if (!int.TryParse(lastCountValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedLastCount) || parsedLastCount < 1)
+                {
+                    await _stderr.WriteLineAsync("Option '--last' requires a positive integer.".AsMemory(), ct).ConfigureAwait(false);
+                    return 1;
+                }
+
+                metricsLastCount = parsedLastCount;
+                lastProvided = true;
+                continue;
+            }
+
             if (!endOfOptions && arg == "--compare")
             {
                 if (i + 2 >= args.Length)
@@ -1114,6 +1168,19 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
             return 1;
         }
 
+        if (lastProvided && !metricsReport)
+        {
+            await _stderr.WriteLineAsync("Option '--last' requires '--metrics-report'.".AsMemory(), ct).ConfigureAwait(false);
+            return 1;
+        }
+
+        if (!metricsLog)
+        {
+            string? metricsEnv = Environment.GetEnvironmentVariable("SECONDBRAIN_METRICS_LOG");
+            metricsLog = string.Equals(metricsEnv, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(metricsEnv, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
         if (!TryResolveVaultPath(vaultOption, vaultProvided, out var fullVaultPath, out var pathError))
         {
             await _stderr.WriteLineAsync((pathError ?? "Invalid vault path.").AsMemory(), ct).ConfigureAwait(false);
@@ -1148,6 +1215,37 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
                 await _stdout.WriteLineAsync(comparisonMarkdown.AsMemory(), ct).ConfigureAwait(false);
             }
 
+            return 0;
+        }
+
+        string effectiveMetricsLogPath = metricsLogPath is null
+            ? Path.Combine(fullVaultPath, ".brain", "metrics", MetricsRunRecorder.DefaultLogFileName)
+            : Path.GetFullPath(metricsLogPath);
+
+        if (metricsReport)
+        {
+            IReadOnlyList<MetricsRunRecord> runRecords;
+            try
+            {
+                runRecords = MetricsRunRecorder.ReadAll(effectiveMetricsLogPath);
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or FormatException)
+            {
+                await _stderr.WriteLineAsync($"Failed to read metrics log: {ex.Message}".AsMemory(), ct).ConfigureAwait(false);
+                return 1;
+            }
+
+            IReadOnlyList<MetricsRunRecord> lastRecords = runRecords.Count == 0
+                ? []
+                : MetricsRunRecorder.TakeLast(runRecords, metricsLastCount);
+            if (lastRecords.Count == 0)
+            {
+                await _stderr.WriteLineAsync($"Metrics log '{effectiveMetricsLogPath}' is empty or missing.".AsMemory(), ct).ConfigureAwait(false);
+                return 1;
+            }
+
+            string metricsMarkdown = MetricsRunRecorder.FormatRunsMarkdownTable(lastRecords);
+            await _stdout.WriteLineAsync(metricsMarkdown.AsMemory(), ct).ConfigureAwait(false);
             return 0;
         }
 
@@ -1217,6 +1315,34 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
                 await _stdout.WriteLineAsync(markdown.AsMemory(), ct).ConfigureAwait(false);
             }
 
+            if (metricsLog)
+            {
+                string metricsMode = live
+                    ? (chunkVariants ? MetricsRunRecorder.ModeLiveChunkVariants : MetricsRunRecorder.ModeLive)
+                    : MetricsRunRecorder.ModeOffline;
+                GateResult gateResult = EvalRegressionGate.Evaluate(report);
+                var runId = Guid.NewGuid();
+                MetricsRunRecord runRecord = MetricsRunRecorder.Capture(report, runId, metricsMode, gateResult);
+                try
+                {
+                    await MetricsRunRecorder.AppendAsync(effectiveMetricsLogPath, runRecord, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    await _stderr.WriteLineAsync($"Metrics log write failed: {ex.Message}".AsMemory(), ct).ConfigureAwait(false);
+                    return 1;
+                }
+
+                if (json)
+                {
+                    await _stderr.WriteLineAsync($"Metrics logged: {Path.GetFullPath(effectiveMetricsLogPath)} (run {runId:N})".AsMemory(), ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _stdout.WriteLineAsync($"Metrics logged: {Path.GetFullPath(effectiveMetricsLogPath)} (run {runId:N})".AsMemory(), ct).ConfigureAwait(false);
+                }
+            }
+
             return 0;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1281,7 +1407,13 @@ public sealed partial class CliApp(TextWriter stdout, TextWriter stderr, TimePro
               search <query...>             Search notes (--limit <n>, --tags <csv>, --type <NoteType>, --prefix <path>)
               show <relativePath>           Print note frontmatter and body
               rebuild-index                 Rebuild SQLite index from vault notes
-              eval                          Run link evaluation (--gold <dir>, --live, --chunk-variants, --compare <a.json> <b.json>)
+              eval                          Run link evaluation (--gold <dir>, --live, --chunk-variants, --compare <a.json> <b.json>, --metrics-log, --metrics-report)
+
+            Eval metrics journal:
+              --metrics-log                 Append the run record to the metrics log after eval
+              --metrics-log-path <path>     Metrics log path (default: <vault>/.brain/metrics/runs.jsonl)
+              --metrics-report [--last N]   Print recent runs as a RUNS.md-style table
+              SECONDBRAIN_METRICS_LOG=1     Enable --metrics-log without the flag
 
             Common Options:
               --vault <path>                Vault directory (default: SECONDBRAIN_VAULT or current directory)

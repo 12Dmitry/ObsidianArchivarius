@@ -220,6 +220,34 @@ public sealed class CliSmokeTests : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(missingShowPath.Stderr));
     }
 
+    [Fact]
+    public async Task Eval_MetricsLogFlag_AppendsRunRecord_And_MetricsReportPrintsTable()
+    {
+        string metricsPath = Path.Combine(_vaultPath, "metrics-runs.jsonl");
+
+        var run = await RunCliAsync("eval", "--vault", _vaultPath, "--metrics-log", "--metrics-log-path", metricsPath);
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(string.Empty, run.Stderr);
+        Assert.Contains("Metrics logged:", run.Stdout, StringComparison.Ordinal);
+        Assert.True(File.Exists(metricsPath));
+
+        string[] logLines = [.. File.ReadAllLines(metricsPath).Where(static line => !string.IsNullOrWhiteSpace(line))];
+        Assert.Single(logLines);
+
+        using var doc = JsonDocument.Parse(logLines[0]);
+        Assert.Equal("metrics-run/1", doc.RootElement.GetProperty("schema").GetString());
+        Assert.Equal("offline", doc.RootElement.GetProperty("mode").GetString());
+        Assert.Equal("L", doc.RootElement.GetProperty("configs")[0].GetProperty("name").GetString());
+
+        var report = await RunCliAsync("eval", "--vault", _vaultPath, "--metrics-report", "--metrics-log-path", metricsPath, "--last", "5");
+
+        Assert.Equal(0, report.ExitCode);
+        Assert.Equal(string.Empty, report.Stderr);
+        Assert.Contains("| Дата | Конфиг |", report.Stdout, StringComparison.Ordinal);
+        Assert.Contains("| L |", report.Stdout, StringComparison.Ordinal);
+    }
+
     private async Task<(int ExitCode, string Stdout, string Stderr)> RunCliAsync(params string[] args)
     {
         using var stdout = new StringWriter();
